@@ -20,24 +20,24 @@ package tanh_pkg;
   // Parametros
   // ------------------------------------------------------------------------
   parameter int    N_TERMS   = 4;                // terminos de la serie
-  parameter int    XF        = 14;               // bits fraccionarios de X, Y y Salida (Q2.14)
-  parameter int    AI        = 6;                // bits enteros de Aux_D / Temp (Q6.8)
-  parameter int    AF        = 8;                // bits fraccionarios de Aux_D / Temp y de la hoja Excel '8'
-  parameter int    CF        = 7;                // bits fraccionarios de los coeficientes (Q1.7)
+  parameter int    X_frac        = 14;               // bits fraccionarios de X, Y y Salida (Q2.14)
+  parameter int    nInt_Aux_D        = 6;                // bits enteros de Aux_D / Temp (Q6.8)
+  parameter int    nFrac_Aux_D        = 8;                // bits fraccionarios de Aux_D / Temp y de la hoja Excel '8'
+  parameter int    nFrac_Coeff        = 7;                // bits fraccionarios de los coeficientes (Q1.7)
   parameter int    LAT       = 4*N_TERMS - 3;    // ciclos de calculo (13)
   parameter real   T_CLK     = 50.0;             // 20 MHz
   parameter real   PI        = 3.14159265358979;
   parameter real   X_TRABAJO = 60.0*PI/180.0;    // rango de trabajo: +-60 grados
   parameter real   X_DOMINIO = PI/2.0;           // dominio de entrada: +-pi/2
   parameter real   ERR_MAX   = 0.05;             // error relativo maximo (5 %)
-  parameter int    EXCEL_TOL_AF = 2;             // diferencia maxima con Excel, en LSB de 2^-AF
+  parameter int    EXCEL_TOL_nFrac_Aux_D = 2;             // diferencia maxima con Excel, en LSB de 2^-nFrac_Aux_D
   parameter int    N_RAND    = 100;              // transacciones aleatorias (Test 08)
   parameter int    SEMILLA   = 2026;
   parameter string EXCEL_FILE_DEF = "excel_muestras.txt";
 
-  localparam real ESCALA    = 2.0**XF;           // 16384
-  localparam int  LSB_AF    = 2**(XF - AF);      // 1 LSB de 2^-AF en codigos Q2.14 (64)
-  localparam int  EXCEL_TOL = EXCEL_TOL_AF * LSB_AF;
+  localparam real ESCALA    = 2.0**X_frac;           // 16384
+  localparam int  LSB_nFrac_Aux_D    = 2**(X_frac - nFrac_Aux_D);      // 1 LSB de 2^-nFrac_Aux_D en codigos Q2.14 (64)
+  localparam int  EXCEL_TOL = EXCEL_TOL_nFrac_Aux_D * LSB_nFrac_Aux_D;
 
   // Codigos que delimitan el rango de trabajo y el dominio (floor, como en Excel)
   localparam int X_TRAB_MAX = $rtoi($floor( X_TRABAJO*ESCALA));   //  17157
@@ -132,9 +132,9 @@ package tanh_pkg;
     endcase
   endfunction
 
-  // Coeficiente cuantizado en Q1.CF (INT() de Excel = floor), en codigo Q1.CF
+  // Coeficiente cuantizado en Q1.nFrac_Coeff (INT() de Excel = floor), en codigo Q1.nFrac_Coeff
   function automatic longint coef_q(int k);
-    return longint'($floor(coef_real(k) * (2.0**CF)));
+    return longint'($floor(coef_real(k) * (2.0**nFrac_Coeff)));
   endfunction
 
   // Reproduce el desbordamiento de un registro CA2 de 'n' bits
@@ -150,18 +150,18 @@ package tanh_pkg;
   function automatic logic signed [15:0] modelo_serie(logic signed [15:0] x);
     longint xi  = x;
     longint s   = xi;                                    // Salida = X
-    longint aux = ajustar(xi >>> (XF - AF), AI + AF);    // X en Q6.8
+    longint aux = ajustar(xi >>> (X_frac - nFrac_Aux_D), nInt_Aux_D + nFrac_Aux_D);    // X en Q6.8
     longint tmp;
-    aux = ajustar((aux * xi) >>> XF, AI + AF);           // X^2
-    aux = ajustar((aux * xi) >>> XF, AI + AF);           // X^3
+    aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);           // X^2
+    aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);           // X^3
     for (int k = 1; k < N_TERMS; k++) begin
       tmp = aux;
-      aux = ajustar((aux * (coef_q(k) <<< (XF - CF))) >>> XF, AI + AF);  // a_k x^(2k+1)
-      s   = ajustar(s + (aux <<< (XF - AF)), 16);                        // Salida += Aux_D
+      aux = ajustar((aux * (coef_q(k) <<< (X_frac - nFrac_Coeff))) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);  // a_k x^(2k+1)
+      s   = ajustar(s + (aux <<< (X_frac - nFrac_Aux_D)), 16);                        // Salida += Aux_D
       aux = tmp;
       if (k < N_TERMS - 1) begin
-        aux = ajustar((aux * xi) >>> XF, AI + AF);       // x^(2k+2)
-        aux = ajustar((aux * xi) >>> XF, AI + AF);       // x^(2k+3)
+        aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);       // x^(2k+2)
+        aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);       // x^(2k+3)
       end
     end
     return s[15:0];
@@ -175,8 +175,8 @@ package tanh_pkg;
     real s  = xt;
     real p, t;
     for (int k = 1; k < N_TERMS; k++) begin
-      p = $floor((xt ** (2*k+1)) * (2.0**AF)) / (2.0**AF);
-      t = $floor(p * (real'(coef_q(k)) / (2.0**CF)) * (2.0**AF)) / (2.0**AF);
+      p = $floor((xt ** (2*k+1)) * (2.0**nFrac_Aux_D)) / (2.0**nFrac_Aux_D);
+      t = $floor(p * (real'(coef_q(k)) / (2.0**nFrac_Coeff)) * (2.0**nFrac_Aux_D)) / (2.0**nFrac_Aux_D);
       s = s + t;
     end
     return $rtoi($floor(s * ESCALA + 0.5));   // s*2^14 ya es entero

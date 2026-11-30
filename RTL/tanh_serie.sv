@@ -52,9 +52,9 @@
 
 module tanh_serie #(
   parameter int N_TERMS = 4,     // nº de terminos (>= 2)
-  parameter int AI      = 6,     // bits enteros de Aux_D y Temp (incl. signo)
-  parameter int AF      = 8,     // bits fraccionarios de Aux_D y Temp
-  parameter int CF      = 7      // bits fraccionarios de los coeficientes
+  parameter int nInt_Aux_D      = 6,     // bits enteros de Aux_D y Temp (incl. signo)
+  parameter int nFrac_Aux_D      = 8,     // bits fraccionarios de Aux_D y Temp
+  parameter int nFrac_Coeff      = 7      // bits fraccionarios de los coeficientes
 )(
   input  logic               Clk,
   input  logic               ResetN,     // asincrono, activo a nivel bajo
@@ -64,16 +64,16 @@ module tanh_serie #(
   output logic               DataValid   // resultado valido (1 ciclo)
 );
 
-  localparam int XF   = 14;                      // bits fraccionarios de X, Y y Salida
-  localparam int AW   = AI + AF;                 // ancho de Aux_D / Temp   (14)
-  localparam int PW   = AW + 16;                 // ancho del producto      (30, Q8.22)
-  localparam int EW   = AI + XF;                 // operandos de la suma    (20, Q6.14)
-  localparam int SW   = EW + 1;                  // resultado de la suma    (21, Q7.14)
-  localparam int KW   = $clog2(N_TERMS);         // ancho de Sel_2
-  localparam int NCYC = 4*N_TERMS - 3;           // ciclos de calculo (13)
-  localparam int CW   = $clog2(NCYC + 1);        // ancho del contador
+  localparam int X_frac   = 14;                      // bits fraccionarios de X, Y y Salida
+  localparam int W_Aux_D   = nInt_Aux_D + nFrac_Aux_D;                 // ancho de Aux_D / Temp   (14)
+  localparam int W_prod   = W_Aux_D + 16;                 // ancho del producto      (30, Q8.22)
+  localparam int EW   = nInt_Aux_D + X_frac;                 // operandos de la suma    (20, Q6.14)
+  localparam int W_sum   = EW + 1;                  // resultado de la suma    (21, Q7.14)
+  localparam int W_Sel2   = $clog2(N_TERMS);         // ancho de Sel_2
+  localparam int N_cycle = 4*N_TERMS - 3;           // ciclos de calculo (13)
+  localparam int W_counter   = $clog2(N_cycle + 1);        // ancho del contador
 
-  // ---------------- Coeficientes: Q1.CF truncados, ampliados a Q2.14 --------
+  // ---------------- Coeficientes: Q1.nFrac_Coeff truncados, ampliados a Q2.14 --------
   function automatic logic signed [15:0] coef(input int k);
     real c;
     case (k)
@@ -85,8 +85,8 @@ module tanh_serie #(
       5: c = -1382.0/155925.0;
       default: c = 0.0;
     endcase
-    if (k == 0) return 16'sd1 <<< XF;                      // +1 exacto
-    return 16'($rtoi($floor(c * (2.0**CF)))) <<< (XF - CF); // INT() de Excel = floor
+    if (k == 0) return 16'sd1 <<< X_frac;                      // +1 exacto
+    return 16'($rtoi($floor(c * (2.0**nFrac_Coeff)))) <<< (X_frac - nFrac_Coeff); // INT() de Excel = floor
   endfunction
 
   logic signed [15:0] COEF [N_TERMS];
@@ -98,34 +98,34 @@ module tanh_serie #(
 
   // ---------------- Señales de control ------------------------------------
   logic          Start, Load, Ena_1, Ena_2, Load_Temp, Sel_1;
-  logic [KW-1:0] Sel_2;
+  logic [W_Sel2-1:0] Sel_2;
   logic          Clr;                    // ciclo 0: inicializa los registros
   logic          Fin;                    // ultimo ciclo de calculo
 
   typedef enum logic {ESPERA, CALCULO} estado_t;
   estado_t       estado;
-  logic [CW-1:0] ciclo;                  // 1 .. NCYC
+  logic [W_counter-1:0] ciclo;                  // 1 .. N_cycle
 
   // ---------------- Ruta de datos ------------------------------------------
   logic signed [15:0]   X_reg;           // Q2.14
-  logic signed [AW-1:0] Xa;              // X en Q6.8
-  logic signed [AW-1:0] Aux_D, Temp;     // Q6.8
+  logic signed [W_Aux_D-1:0] Xa;              // X en Q6.8
+  logic signed [W_Aux_D-1:0] Aux_D, Temp;     // Q6.8
   logic signed [15:0]   Salida;          // Q2.14
   logic signed [15:0]   OpB;             // Q2.14
-  logic signed [PW-1:0] Prod;            // Q8.22
-  logic signed [AW-1:0] Mult, MuxStart, MuxLoad;
+  logic signed [W_prod-1:0] Prod;            // Q8.22
+  logic signed [W_Aux_D-1:0] Mult, MuxStart, MuxLoad;
   logic signed [EW-1:0] AuxExt, SalExt;  // Q6.14
-  logic signed [SW-1:0] Suma;            // Q7.14
+  logic signed [W_sum-1:0] Suma;            // Q7.14
 
-  assign Xa       = AW'(X_reg >>> (XF - AF));      // Q2.14 -> Q6.8 (floor)
+  assign Xa       = W_Aux_D'(X_reg >>> (X_frac - nFrac_Aux_D));      // Q2.14 -> Q6.8 (floor)
   assign OpB      = Sel_1 ? COEF[Sel_2] : X_reg;   // muxes Sel_2 / Sel_1
   assign Prod     = Aux_D * OpB;                   // Q8.22
-  assign Mult     = AW'(Prod >>> XF);              // Q8.22 -> Q6.8 (floor)
+  assign Mult     = W_Aux_D'(Prod >>> X_frac);              // Q8.22 -> Q6.8 (floor)
   assign MuxStart = Start ? Mult : Xa;
   assign MuxLoad  = Load  ? MuxStart : Temp;
-  assign AuxExt   = EW'(Aux_D) <<< (XF - AF);      // Q6.8  -> Q6.14 (ceros)
+  assign AuxExt   = EW'(Aux_D) <<< (X_frac - nFrac_Aux_D);      // Q6.8  -> Q6.14 (ceros)
   assign SalExt   = EW'(Salida);                   // Q2.14 -> Q6.14 (signo)
-  assign Suma     = SW'(AuxExt) + SW'(SalExt);     // Q7.14
+  assign Suma     = W_sum'(AuxExt) + W_sum'(SalExt);     // Q7.14
 
   // Registro de entrada X
   always_ff @(posedge Clk or negedge ResetN)
@@ -157,7 +157,7 @@ module tanh_serie #(
       ciclo  <= '0;
     end else begin
       case (estado)
-        ESPERA:  if (EnaData) begin estado <= CALCULO; ciclo <= CW'(1); end
+        ESPERA:  if (EnaData) begin estado <= CALCULO; ciclo <= W_counter'(1); end
         CALCULO: if (Fin)     begin estado <= ESPERA;  ciclo <= '0;     end
                  else         ciclo <= ciclo + 1'b1;
         default: begin estado <= ESPERA; ciclo <= '0; end
@@ -165,7 +165,7 @@ module tanh_serie #(
     end
 
   assign Clr = (estado == ESPERA) && EnaData;
-  assign Fin = (estado == CALCULO) && (ciclo == CW'(NCYC));
+  assign Fin = (estado == CALCULO) && (ciclo == W_counter'(N_cycle));
 
   // Decodificacion de las señales de control segun el ciclo
   //   C1: carga X | C2: X^2 | C3: X^3
@@ -190,7 +190,7 @@ module tanh_serie #(
       end else begin
         case (fase)
           0: begin                            // Aux_D <= a_k*x^(2k+1) ; Temp <= x^(2k+1)
-               Sel_1 = 1'b1; Sel_2 = KW'(k); Ena_1 = 1'b0; Load_Temp = 1'b1;
+               Sel_1 = 1'b1; Sel_2 = W_Sel2'(k); Ena_1 = 1'b0; Load_Temp = 1'b1;
              end
           1: begin                            // Salida += Aux_D
                Ena_2 = 1'b0; Ena_1 = 1'b0;

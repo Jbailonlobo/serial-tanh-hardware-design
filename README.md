@@ -172,37 +172,70 @@ Cobertura funcional: `cg_entradas` (11 regiones del intervalo de entrada) y `cg_
 
 ## Simulación
 
-### QuestaSim
-
-Ejecutar `ejecutar.do` desde la carpeta de la práctica (allí está `referencia_excel.dat` y se fija la semilla del ID08).
-
 ### Vivado (XSim)
 
-1. Añadir los ficheros de `RTL/` y `testbench/` como fuentes de simulación, con `tb_tanh` como módulo superior.
+1. Añadir los ficheros de `RTL/` y `testbench/` como fuentes de simulación, con `tb_top` como módulo superior.
 2. Copiar `referencia_excel.dat` a `<proyecto>.sim/sim_1/behav/xsim/` o añadirlo al proyecto como fichero de simulación; si no, el ID03 termina con `$fatal`.
-3. *Run Simulation* y después `run all` en la consola Tcl (por defecto Vivado solo simula 1 µs). La simulación se detiene en el `$stop` final, a unos 162 µs.
+3. Pulsar *Run Simulation*.
+4. Por defecto Vivado solo muestra el reloj y solo simula 1 µs. Para ver todas las ondas y simular hasta el final, ejecutar en la consola Tcl:
+
+   ```tcl
+   restart
+   add_wave /tb_top/vif
+   add_wave /tb_top/dut
+   run all
+   ```
+
+   - `add_wave /tb_top/vif` añade las entradas y salidas del circuito (`Clk`, `ResetN`, `X`, `EnaData`, `Y`, `DataValid`).
+   - `add_wave /tb_top/dut` añade los registros y las señales de control internas.
+   - Las señales deben añadirse **antes** de `run all`; si se añaden después, aparecen sin valores.
+
+
+
 
 ## Resultados (Vivado 2025.2, 30/11/2026)
 
-| ID | Estado | Comprobaciones | Fallos | Implementación | Precisión | Excel |
-|---|---|---|---|---|---|---|
-| 01 | FALLA | 5314 | 46 | 0 | 13 | 33 |
-| 02 | PASA | 415 | 0 | 0 | 0 | 0 |
-| 03 | FALLA | 8051 | 31 | 0 | 8 | 23 |
-| 04 | PASA | 673 | 0 | 0 | 0 | 0 |
-| 05 | PASA | 1315 | 0 | 0 | 0 | 0 |
-| 06 | PASA | 626 | 0 | 0 | 0 | 0 |
-| 07 | PASA | 3 | 0 | 0 | 0 | 0 |
-| 08 | PASA | 15901 | 0 | 0 | 0 | 0 |
-| 09 | PASA | 1597 | 0 | 0 | 0 | 0 |
+La simulación termina con `$finish` a 138 025 ns. **Todos los tests pasan: 0 errores y 0 aserciones fallidas.**
 
-- **Aserciones fallidas: 0.** Cobertura de entradas y de protocolo: **100 %**.
-- **Ningún fallo de implementación:** el circuito coincide bit a bit con su modelo en todos los ciclos y todas las muestras.
+| Test | Prueba | Comprobaciones | Errores | Aserciones | Resultado |
+|---|---|---|---|---|---|
+| 01 | Precisión en [−π/2, π/2] (pasos de 0,1 rad) frente a Excel | 121 | 0 | 0 | PASA |
+| 02 | `EnaData` controla la lectura de un nuevo valor | 9 | 0 | 0 | PASA |
+| 03 | Aritmética: casos dirigidos y 25 muestras del Excel | 197 | 0 | 0 | PASA |
+| 04 | Muestra capturada y peticiones durante la ocupación | 21 | 0 | 0 | PASA |
+| 05 | Reset durante el cálculo y recuperación | 24 | 0 | 0 | PASA |
+| 06 | Latencia y ritmo máximo (capturas cada 14 ciclos) | 24 | 0 | 0 | PASA |
+| 07 | Reset inicial asíncrono | 1 | 0 | 0 | PASA |
+| 08 | 100 transacciones aleatorias en [−π/2, π/2] (semilla 2026) | 344 | 0 | 0 | PASA |
+| **Total** | | **741** | **0** | **0** | **PASA** |
 
-### Interpretación de los fallos
+### Precisión
 
-1. **Precisión cerca de cero (8 fallos en ID03).** Al pasar X a Q6.8 se pierden 6 bits, así que el término X solo vale múltiplos de 64 LSB y los negativos se truncan hacia −∞. Con X = −1 se obtiene Y = −64 (error relativo del 6300 %, el máximo informado); con X = 1, 2 o 63, Y = 0 (100 %). En valor absoluto son pocos LSB.
-2. **Precisión en los extremos (13 fallos en ID01).** Para |x| > ~1,1 la serie truncada en x⁷ deja de aproximar tanh: en ±π/2 da ≈ 0,25 frente a 0,92 (≈ 73 %). Es una limitación matemática de la serie, no del hardware. El ID01 exige el 5 % en todo [−π/2, π/2], mientras que el ID03 solo dentro de ±π/3.
-3. **Diferencias con el Excel (33 fallos en ID01 y 23 en ID03).** El Excel conserva X completo y calcula las potencias directamente; el circuito trunca X a Q6.8 y cada producto intermedio. Las diferencias van de 1 a 67 LSB. El modelo `referencia_excel` coincide con las 25 filas del `.dat`, por lo que la discrepancia es de método, no de lectura.
+El error relativo se mide frente a la tanh ideal. Se exige < 5 % dentro del rango de trabajo, ±60° (±π/3 ≈ ±1,047 rad).
 
-Para que estas comprobaciones pasen habría que limitar la exigencia del 5 % al intervalo de trabajo y comparar con un Excel que reproduzca los truncados Q6.8 (o relajar la tolerancia).
+| Test | Resultados | Máx. \|Y − Excel\| (códigos Q2.14) | Error máx. en el rango de trabajo | Fuera del rango |
+|---|---|---|---|---|
+| 01 | 33 | 128 | 3,821 % | máx. 73,12 %, 11 muestras ≥ 5 % |
+| 03 | 36 | 64 | 4,395 % | — |
+| 08 | 100 | 128 | 3,812 % | máx. 70,77 %, 55 muestras ≥ 5 % |
+
+- **Dentro de ±60° el error nunca llega al 5 %.** El peor caso es 4,395 %, en el test 03.
+- **Fuera de ±60° el error crece rápidamente:** 6,5 % en x = 1,13 rad y 73,1 % en ±π/2, donde el circuito da ≈ 0,25 frente a 0,917. Es una limitación matemática de la serie truncada en x⁷, no del hardware, y por eso esas muestras se informan pero no cuentan como error.
+- **Diferencias con el Excel:** son siempre múltiplos de 64 códigos Q2.14, es decir, de 1 o 2 pasos de 2⁻⁸ (la resolución de Q6.8). El Excel cuantifica cada potencia directamente, mientras que el circuito trunca después de cada producto intermedio, y eso puede desplazar un paso cada término.
+
+### Protocolo
+
+- **Test 04:** las tres peticiones con `EnaData` durante el cálculo (ciclos 1, 6 y 12, con X = −8192) se ignoran y no sustituyen la muestra capturada.
+- **Test 05:** el reset entre flancos en los ciclos 1, 6 y 12 cancela la operación en curso (X = 12000) y el circuito se recupera correctamente.
+- **Monitor:** 184 capturas, 181 resultados, 3 peticiones ignoradas y 3 operaciones canceladas. Las 3 capturas sin resultado son justo las canceladas por reset.
+
+### Cobertura funcional
+
+| Grupo | Qué mide | Cobertura |
+|---|---|---|
+| `cg_entrada` | Regiones de X, signo e Y | 100 % |
+| `cg_ocupado` | Peticiones ignoradas durante el cálculo | 75 % |
+| `cg_reset_ritmo` | Fase del cálculo en la que llega el reset | 80 % |
+| `cg_separacion` | Ritmo de capturas | 100 % |
+
+`cg_ocupado` y `cg_reset_ritmo` no llegan al 100 % porque los tests 04 y 05 solo prueban tres fases del cálculo (ciclos 1, 6 y 12). Para cerrarlos habría que añadir las fases que faltan en esos grupos.

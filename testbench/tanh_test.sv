@@ -9,7 +9,7 @@
 //============================================================================
 `timescale 1ns/1ps
 
-program automatic tanh_test (tanh_if vif);
+program automatic tanh_test (tanh_if vif); //definimos testbench
   import tanh_pkg::*;
 
   mailbox #(tanh_transaction) mb_sb;

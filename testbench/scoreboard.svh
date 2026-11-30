@@ -90,14 +90,14 @@ class tanh_scoreboard;
     if (id == 1 || id == 3)
       tb_report::check(id, dif <= EXCEL_TOL, "SCB",
         $sformatf("X = %0d: |Y - Excel| = %0d codigos Q2.14 = %0.2f LSB de 2^-%0d (max %0d)",
-                  tr.x, dif, real'(dif)/LSB_AF, AF, EXCEL_TOL_AF));
+                  tr.x, dif, real'(dif)/LSB_nFrac_Aux_D, nFrac_Aux_D, EXCEL_TOL_nFrac_Aux_D));
 
     if (excel_fichero.exists(int'(tr.x))) begin
       int d2 = int'(tr.y) - excel_fichero[int'(tr.x)];
       if (d2 < 0) d2 = -d2;
       tb_report::check(id, d2 <= EXCEL_TOL, "SCB",
         $sformatf("Muestra del fichero Excel X = %0d: Y = %0d, Excel = %0d (|dif| = %0.2f LSB de 2^-%0d)",
-                  tr.x, tr.y, excel_fichero[int'(tr.x)], real'(d2)/LSB_AF, AF));
+                  tr.x, tr.y, excel_fichero[int'(tr.x)], real'(d2)/LSB_nFrac_Aux_D, nFrac_Aux_D));
     end
 
     // ---- Precision ----

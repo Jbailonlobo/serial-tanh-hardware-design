@@ -13,9 +13,9 @@ module tb_top;
 
   tanh_serie #(
     .N_TERMS (N_TERMS),
-    .AI      (AI),
-    .AF      (AF),
-    .CF      (CF)
+    .nInt_Aux_D      (nInt_Aux_D),
+    .nFrac_Aux_D      (nFrac_Aux_D),
+    .nFrac_Coeff      (nFrac_Coeff)
   ) dut (
     .Clk       (vif.Clk),
     .ResetN    (vif.ResetN),
