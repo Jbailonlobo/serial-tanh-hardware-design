@@ -1,30 +1,16 @@
-
 //============================================================================
-// Digital Mocroelectronics
-// Engineer 1: José Bailón Lobo | NIA: 100471966
-// Engineer 2: Mónica López Trujillo | NIA: 100604885
-// Engineer 3: Paola Montes García | NIA: 100495721
-// 
-// Design Name: Calculo de tanh(X) por Serie de Taylor. Arquitectura SERIE
-// Module Name: ejem
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
+// tanh_serie.sv  -  Calculo de tanh(X) por Serie de Taylor. Arquitectura SERIE
 //
-//   tanh(x) ~ x + a3*x^3 + a5*x^5 + a7*x^7      (a3=-1/3, a5=2/15, a7=-17/315)
+//   tanh(x) ~ x + a3*x^3 + a5*x^5 + a7*x^7
 //
-//   X : 16 bits CA2, Q2.14  (rango [-2, 2))
-//   Y : 16 bits CA2, Q3.13  (|p(x)| <= 3.31 en [-2,2) con 4 terminos)
-//   Formato interno (Aux_D, Temp, Salida, coeficientes): 32 bits, Q10.22
+//   Decisiones de diseño tomadas de la hoja Excel del grupo:
+//     X         : 16 bits CA2, Q2.14
+//     a_k       :  8 bits CA2, Q1.7, truncados  ->  a3=-43/128, a5=17/128, a7=-7/128
+//     Parciales : se truncan (floor) a 14 bits fraccionarios tras cada producto
+//     Y         : 16 bits CA2, Q2.14 (satura fuera de [-2, 2))
+//     4 terminos -> error < 5 % en el rango de trabajo [-60º, +60º]
 //
-//   Entradas:
+//   Ruta de datos (Figura 2) y polaridad de las señales de control:
 //     Start     : 0 -> X_reg          1 -> producto del multiplicador
 //     Load      : 0 -> Temp           1 -> salida del mux Start
 //     Ena_1     : 0 -> carga Aux_D    1 -> Aux_D conserva su valor
@@ -51,12 +37,14 @@
 //
 //   En general: 4*N_TERMS - 3 ciclos de calculo tras el flanco de captura.
 //============================================================================
+`timescale 1ns/1ps
 
 module tanh_serie #(
-  parameter int N_TERMS = 4,           // nº de terminos (>= 2)
-  parameter int W       = 32,          // ancho interno
-  parameter int FW      = 22,          // bits fraccionarios internos (Q10.22)
-  parameter int YI      = 3            // bits de parte entera de Y (incl. signo)
+  parameter int N_TERMS = 4,     // nº de terminos (>= 2)
+  parameter int W       = 32,    // ancho de los registros internos
+  parameter int FW      = 14,    // bits fraccionarios de los datos internos
+  parameter int CF      = 7,     // bits fraccionarios de los coeficientes
+  parameter int YI      = 2      // bits de parte entera de Y (incl. signo)
 )(
   input  logic               Clk,
   input  logic               ResetN,     // asincrono, activo a nivel bajo
@@ -66,13 +54,13 @@ module tanh_serie #(
   output logic               DataValid   // resultado valido (1 ciclo)
 );
 
-  localparam int XF     = 14;                    // bits fraccionarios de X
-  localparam int YF     = 16 - YI;               // bits fraccionarios de Y
-  localparam int KW     = $clog2(N_TERMS);       // ancho de Sel_2
-  localparam int NCYC   = 4*N_TERMS - 3;         // ciclos de calculo (13)
-  localparam int CW     = $clog2(NCYC + 1);      // ancho del contador
+  localparam int XF   = 14;                      // bits fraccionarios de X
+  localparam int YF   = 16 - YI;                 // bits fraccionarios de Y
+  localparam int KW   = $clog2(N_TERMS);         // ancho de Sel_2
+  localparam int NCYC = 4*N_TERMS - 3;           // ciclos de calculo (13)
+  localparam int CW   = $clog2(NCYC + 1);        // ancho del contador
 
-  // ---------------- Coeficientes a_k en Q(W-FW).FW ------------------------
+  // ---------------- Coeficientes a_k en Q1.CF (truncados, como en Excel) ----
   function automatic logic signed [W-1:0] coef(input int k);
     real c;
     case (k)
@@ -84,7 +72,7 @@ module tanh_serie #(
       5: c = -1382.0/155925.0;
       default: c = 0.0;
     endcase
-    return $rtoi(c * (2.0**FW) + ((c >= 0.0) ? 0.5 : -0.5));   // redondeo
+    return $rtoi($floor(c * (2.0**CF)));     // INT() de Excel = floor
   endfunction
 
   logic signed [W-1:0] COEF [N_TERMS];
@@ -109,12 +97,15 @@ module tanh_serie #(
   logic signed [W-1:0]   Xint;
   logic signed [W-1:0]   Aux_D, Temp, Salida;
   logic signed [W-1:0]   OpB, Mult, Suma, MuxStart, MuxLoad;
-  logic signed [2*W-1:0] Prod;
+  logic signed [2*W-1:0] Prod, ProdSh;
 
-  assign Xint     = W'(X_reg) <<< (FW - XF);         // Q2.14 -> Q10.22
+  assign Xint     = W'(X_reg) <<< (FW - XF);         // Q2.14 -> formato interno
   assign OpB      = Sel_1 ? COEF[Sel_2] : Xint;      // muxes Sel_2 / Sel_1
   assign Prod     = Aux_D * OpB;
-  assign Mult     = Prod[FW +: W];                   // truncado a FW bits frac.
+  // Truncado (floor) a FW bits fraccionarios: el producto por X tiene 2*FW
+  // bits fraccionarios y el producto por un coeficiente FW+CF.
+  assign ProdSh   = Sel_1 ? (Prod >>> CF) : (Prod >>> FW);
+  assign Mult     = ProdSh[W-1:0];
   assign MuxStart = Start ? Mult : Xint;
   assign MuxLoad  = Load  ? MuxStart : Temp;
   assign Suma     = Salida + Aux_D;
@@ -167,7 +158,6 @@ module tanh_serie #(
   //     fase 3: x^(2k+3)
   always_comb begin
     int c, fase, k;
-    // Valores por defecto: no se carga nada
     Start = 1'b1; Load = 1'b1; Ena_1 = 1'b1; Ena_2 = 1'b1;
     Load_Temp = 1'b0; Sel_1 = 1'b0; Sel_2 = '0;
     c    = int'(ciclo);
@@ -182,7 +172,7 @@ module tanh_serie #(
       end else if (c == 3) begin              // Aux_D <= X^3
         Ena_1 = 1'b0;
       end else begin
-        unique case (fase)
+        case (fase)
           0: begin                            // Aux_D <= a_k*x^(2k+1) ; Temp <= x^(2k+1)
                Sel_1 = 1'b1; Sel_2 = KW'(k); Ena_1 = 1'b0; Load_Temp = 1'b1;
              end
@@ -191,15 +181,13 @@ module tanh_serie #(
                if (Fin) Start = 1'b0;         // ultimo ciclo: Aux_D <= X
                else     Load  = 1'b0;         // Aux_D <= Temp
              end
-          2, 3: Ena_1 = 1'b0;                 // Aux_D <= Aux_D * X
+          default: Ena_1 = 1'b0;              // fases 2 y 3: Aux_D <= Aux_D * X
         endcase
       end
     end
   end
 
   // ---------------- Registro de salida con saturacion ----------------------
-  // En el ultimo flanco se registra Salida + Aux_D (el mismo valor que
-  // se guarda en Salida) y se activa DataValid.
   localparam int SH = FW - YF;
   logic signed [W-1:0] Yfull;
   logic signed [15:0]  Ysat;
