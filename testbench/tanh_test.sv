@@ -211,7 +211,7 @@ program automatic tanh_test (tanh_if vif);
   task automatic test08();
     tanh_transaction tr = new();
     int n0 = mon.n_resultados;
-    tb_report::set_test(8, $sformatf("%0d transacciones aleatorias (semilla %0d)", N_RAND, SEMILLA));
+    tb_report::set_test(8, $sformatf("%0d transacciones aleatorias en [-pi/2, pi/2] (semilla %0d)", N_RAND, SEMILLA));
     tr.srandom(SEMILLA);
     repeat (N_RAND) begin
       tb_report::check(8, tr.randomize(), "TEST", "randomize() de la transaccion");

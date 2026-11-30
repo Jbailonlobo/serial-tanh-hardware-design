@@ -10,8 +10,8 @@ class tanh_transaction;
   rand bit               en_trabajo;     // la muestra cae en el rango de trabajo
   rand int unsigned      espera;         // ciclos extra de reposo tras el resultado
 
-  // Rango completo de X; 60 % de las muestras dentro del rango de trabajo
-  constraint c_rango   { x inside {[-32768:32767]}; }
+  // Dominio de entrada [-pi/2, pi/2]; 60 % de las muestras en el rango de trabajo
+  constraint c_rango   { x inside {[X_DOM_MIN:X_DOM_MAX]}; }
   constraint c_trabajo { en_trabajo dist {1 := 60, 0 := 40};
                          en_trabajo -> (x inside {[X_TRAB_MIN:X_TRAB_MAX]});
                         !en_trabajo -> !(x inside {[X_TRAB_MIN:X_TRAB_MAX]}); }

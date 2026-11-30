@@ -3,15 +3,26 @@
 //
 //   tanh(x) ~ x + a3*x^3 + a5*x^5 + a7*x^7
 //
-//   Decisiones de diseño tomadas de la hoja Excel del grupo:
-//     X         : 16 bits CA2, Q2.14
-//     a_k       :  8 bits CA2, Q1.7, truncados  ->  a3=-43/128, a5=17/128, a7=-7/128
-//     Parciales : se truncan (floor) a 14 bits fraccionarios tras cada producto
-//     Y         : 16 bits CA2, Q2.14 (satura fuera de [-2, 2))
-//     4 terminos -> error < 5 % en el rango de trabajo [-60º, +60º]
+//   Formatos (version de recursos reducidos):
+//     X, Y, Salida : 16 bits CA2, Q2.14
+//     Coeficientes : Q1.7 truncados (a3=-43/128, a5=17/128, a7=-7/128),
+//                    ampliados a Q2.14 sin cambiar su valor (junto con la
+//                    constante 1, que no cabe en Q1.7 con signo)
+//     Aux_D, Temp  : 14 bits CA2, Q6.8  ((pi/2)^7 ~ 23,6 < 32)
+//     Producto     : Q6.8 x Q2.14 = Q8.22 (30 bits) -> truncado (floor) a Q6.8
+//     Suma         : Aux_D (Q6.8 -> Q6.14) + Salida (Q2.14 -> Q6.14) = Q7.14,
+//                    se guarda en Q2.14 (las sumas parciales caben para
+//                    |x| <= pi/2)
 //
-//   Ruta de datos (Figura 2) y polaridad de las señales de control:
-//     Start     : 0 -> X_reg          1 -> producto del multiplicador
+//   Dominio de entrada: X en [-pi/2, +pi/2] (intervalo del manual). Fuera de
+//   el, las potencias desbordan Q6.8 y el resultado no es valido.
+//
+//   El termino lineal X se carga en Salida con sus 14 bits fraccionarios en
+//   el ciclo de captura; si se sumara desde Aux_D (Q6.8) perderia 6 bits y el
+//   error relativo para |x| pequeño superaria el 5 %.
+//
+//   Polaridad de las señales de control:
+//     Start     : 0 -> X (Q6.8)       1 -> producto del multiplicador
 //     Load      : 0 -> Temp           1 -> salida del mux Start
 //     Ena_1     : 0 -> carga Aux_D    1 -> Aux_D conserva su valor
 //     Ena_2     : 0 -> Salida<=Salida+Aux_D   1 -> Salida conserva su valor
@@ -20,9 +31,9 @@
 //     Sel_2     : 00 -> 1, 01 -> a3, 10 -> a5, 11 -> a7
 //
 //   Secuencia (N = 4 terminos): ciclo 0 de captura + 13 ciclos de calculo
-//     C0  ESPERA, EnaData=1 : X_reg<=X ; Aux_D, Temp, Salida <= 0
-//     C1  Aux_D <= X
-//     C2  Aux_D <= X^2      ; Salida <= X
+//     C0  ESPERA, EnaData=1 : X_reg<=X ; Salida <= X ; Aux_D, Temp <= 0
+//     C1  Aux_D <= X (Q6.8)
+//     C2  Aux_D <= X^2
 //     C3  Aux_D <= X^3
 //     C4  Aux_D <= a3*X^3   ; Temp <= X^3
 //     C5  Aux_D <= Temp(X^3); Salida <= X + a3X^3
@@ -41,27 +52,29 @@
 
 module tanh_serie #(
   parameter int N_TERMS = 4,     // nº de terminos (>= 2)
-  parameter int W       = 32,    // ancho de los registros internos
-  parameter int FW      = 14,    // bits fraccionarios de los datos internos
-  parameter int CF      = 7,     // bits fraccionarios de los coeficientes
-  parameter int YI      = 2      // bits de parte entera de Y (incl. signo)
+  parameter int AI      = 6,     // bits enteros de Aux_D y Temp (incl. signo)
+  parameter int AF      = 8,     // bits fraccionarios de Aux_D y Temp
+  parameter int CF      = 7      // bits fraccionarios de los coeficientes
 )(
   input  logic               Clk,
   input  logic               ResetN,     // asincrono, activo a nivel bajo
   input  logic signed [15:0] X,          // Q2.14
   input  logic               EnaData,    // dato nuevo (1 ciclo)
-  output logic signed [15:0] Y,          // Q(YI).(16-YI)
+  output logic signed [15:0] Y,          // Q2.14
   output logic               DataValid   // resultado valido (1 ciclo)
 );
 
-  localparam int XF   = 14;                      // bits fraccionarios de X
-  localparam int YF   = 16 - YI;                 // bits fraccionarios de Y
+  localparam int XF   = 14;                      // bits fraccionarios de X, Y y Salida
+  localparam int AW   = AI + AF;                 // ancho de Aux_D / Temp   (14)
+  localparam int PW   = AW + 16;                 // ancho del producto      (30, Q8.22)
+  localparam int EW   = AI + XF;                 // operandos de la suma    (20, Q6.14)
+  localparam int SW   = EW + 1;                  // resultado de la suma    (21, Q7.14)
   localparam int KW   = $clog2(N_TERMS);         // ancho de Sel_2
   localparam int NCYC = 4*N_TERMS - 3;           // ciclos de calculo (13)
   localparam int CW   = $clog2(NCYC + 1);        // ancho del contador
 
-  // ---------------- Coeficientes a_k en Q1.CF (truncados, como en Excel) ----
-  function automatic logic signed [W-1:0] coef(input int k);
+  // ---------------- Coeficientes: Q1.CF truncados, ampliados a Q2.14 --------
+  function automatic logic signed [15:0] coef(input int k);
     real c;
     case (k)
       0: c =  1.0;
@@ -72,10 +85,11 @@ module tanh_serie #(
       5: c = -1382.0/155925.0;
       default: c = 0.0;
     endcase
-    return $rtoi($floor(c * (2.0**CF)));     // INT() de Excel = floor
+    if (k == 0) return 16'sd1 <<< XF;                      // +1 exacto
+    return 16'($rtoi($floor(c * (2.0**CF)))) <<< (XF - CF); // INT() de Excel = floor
   endfunction
 
-  logic signed [W-1:0] COEF [N_TERMS];
+  logic signed [15:0] COEF [N_TERMS];
   generate
     for (genvar i = 0; i < N_TERMS; i++) begin : g_coef
       assign COEF[i] = coef(i);
@@ -85,7 +99,7 @@ module tanh_serie #(
   // ---------------- Señales de control ------------------------------------
   logic          Start, Load, Ena_1, Ena_2, Load_Temp, Sel_1;
   logic [KW-1:0] Sel_2;
-  logic          Clr;                    // puesta a cero de registros (ciclo 0)
+  logic          Clr;                    // ciclo 0: inicializa los registros
   logic          Fin;                    // ultimo ciclo de calculo
 
   typedef enum logic {ESPERA, CALCULO} estado_t;
@@ -93,22 +107,25 @@ module tanh_serie #(
   logic [CW-1:0] ciclo;                  // 1 .. NCYC
 
   // ---------------- Ruta de datos ------------------------------------------
-  logic signed [15:0]    X_reg;
-  logic signed [W-1:0]   Xint;
-  logic signed [W-1:0]   Aux_D, Temp, Salida;
-  logic signed [W-1:0]   OpB, Mult, Suma, MuxStart, MuxLoad;
-  logic signed [2*W-1:0] Prod, ProdSh;
+  logic signed [15:0]   X_reg;           // Q2.14
+  logic signed [AW-1:0] Xa;              // X en Q6.8
+  logic signed [AW-1:0] Aux_D, Temp;     // Q6.8
+  logic signed [15:0]   Salida;          // Q2.14
+  logic signed [15:0]   OpB;             // Q2.14
+  logic signed [PW-1:0] Prod;            // Q8.22
+  logic signed [AW-1:0] Mult, MuxStart, MuxLoad;
+  logic signed [EW-1:0] AuxExt, SalExt;  // Q6.14
+  logic signed [SW-1:0] Suma;            // Q7.14
 
-  assign Xint     = W'(X_reg) <<< (FW - XF);         // Q2.14 -> formato interno
-  assign OpB      = Sel_1 ? COEF[Sel_2] : Xint;      // muxes Sel_2 / Sel_1
-  assign Prod     = Aux_D * OpB;
-  // Truncado (floor) a FW bits fraccionarios: el producto por X tiene 2*FW
-  // bits fraccionarios y el producto por un coeficiente FW+CF.
-  assign ProdSh   = Sel_1 ? (Prod >>> CF) : (Prod >>> FW);
-  assign Mult     = ProdSh[W-1:0];
-  assign MuxStart = Start ? Mult : Xint;
+  assign Xa       = AW'(X_reg >>> (XF - AF));      // Q2.14 -> Q6.8 (floor)
+  assign OpB      = Sel_1 ? COEF[Sel_2] : X_reg;   // muxes Sel_2 / Sel_1
+  assign Prod     = Aux_D * OpB;                   // Q8.22
+  assign Mult     = AW'(Prod >>> XF);              // Q8.22 -> Q6.8 (floor)
+  assign MuxStart = Start ? Mult : Xa;
   assign MuxLoad  = Load  ? MuxStart : Temp;
-  assign Suma     = Salida + Aux_D;
+  assign AuxExt   = EW'(Aux_D) <<< (XF - AF);      // Q6.8  -> Q6.14 (ceros)
+  assign SalExt   = EW'(Salida);                   // Q2.14 -> Q6.14 (signo)
+  assign Suma     = SW'(AuxExt) + SW'(SalExt);     // Q7.14
 
   // Registro de entrada X
   always_ff @(posedge Clk or negedge ResetN)
@@ -127,11 +144,11 @@ module tanh_serie #(
     else if (Clr)       Temp <= '0;
     else if (Load_Temp) Temp <= Aux_D;
 
-  // Salida (Ena_2 activo a nivel bajo)
+  // Salida (Ena_2 activo a nivel bajo). En la captura se carga X en Q2.14.
   always_ff @(posedge Clk or negedge ResetN)
     if (!ResetN)     Salida <= '0;
-    else if (Clr)    Salida <= '0;
-    else if (!Ena_2) Salida <= Suma;
+    else if (Clr)    Salida <= X;
+    else if (!Ena_2) Salida <= Suma[15:0];       // Q7.14 -> Q2.14
 
   // ---------------- Unidad de control --------------------------------------
   always_ff @(posedge Clk or negedge ResetN)
@@ -139,10 +156,11 @@ module tanh_serie #(
       estado <= ESPERA;
       ciclo  <= '0;
     end else begin
-      unique case (estado)
+      case (estado)
         ESPERA:  if (EnaData) begin estado <= CALCULO; ciclo <= CW'(1); end
         CALCULO: if (Fin)     begin estado <= ESPERA;  ciclo <= '0;     end
                  else         ciclo <= ciclo + 1'b1;
+        default: begin estado <= ESPERA; ciclo <= '0; end
       endcase
     end
 
@@ -150,7 +168,7 @@ module tanh_serie #(
   assign Fin = (estado == CALCULO) && (ciclo == CW'(NCYC));
 
   // Decodificacion de las señales de control segun el ciclo
-  //   C1: carga X | C2: X^2 y suma X | C3: X^3
+  //   C1: carga X | C2: X^2 | C3: X^3
   //   A partir de C4 se repite un patron de 4 ciclos por termino k:
   //     fase 0: a_k*x^(2k+1), Temp <= x^(2k+1)
   //     fase 1: Salida += a_k*x^(2k+1), Aux_D <= Temp
@@ -167,9 +185,7 @@ module tanh_serie #(
     if (estado == CALCULO) begin
       if (c == 1) begin                       // Aux_D <= X
         Start = 1'b0; Ena_1 = 1'b0;
-      end else if (c == 2) begin              // Aux_D <= X^2 ; Salida <= X
-        Ena_1 = 1'b0; Ena_2 = 1'b0;
-      end else if (c == 3) begin              // Aux_D <= X^3
+      end else if (c == 2 || c == 3) begin    // Aux_D <= X^2, X^3
         Ena_1 = 1'b0;
       end else begin
         case (fase)
@@ -187,22 +203,13 @@ module tanh_serie #(
     end
   end
 
-  // ---------------- Registro de salida con saturacion ----------------------
-  localparam int SH = FW - YF;
-  logic signed [W-1:0] Yfull;
-  logic signed [15:0]  Ysat;
-  assign Yfull = Suma >>> SH;
-  always_comb
-    if      (Yfull >  W'(32767))  Ysat = 16'sh7FFF;
-    else if (Yfull < -W'(32768))  Ysat = 16'sh8000;
-    else                          Ysat = Yfull[15:0];
-
+  // ---------------- Registro de salida -------------------------------------
   always_ff @(posedge Clk or negedge ResetN)
     if (!ResetN) begin
       Y <= '0; DataValid <= 1'b0;
     end else begin
       DataValid <= Fin;
-      if (Fin) Y <= Ysat;
+      if (Fin) Y <= Suma[15:0];
     end
 
 endmodule

@@ -3,8 +3,9 @@
 //
 //   Para cada resultado que envia el monitor:
 //     - calcula el modelo de la hoja Excel y el error relativo frente a tanh
-//     - Tests 01 y 03: |Y - Excel| <= EXCEL_TOL (y frente a las muestras leidas
-//       del fichero Excel, si la X es una de ellas)
+//     - Tests 01 y 03: |Y - Excel| <= EXCEL_TOL_AF LSB de 2^-8 (y frente a las
+//       muestras leidas del fichero Excel, si la X es una de ellas)
+//     - X fuera del dominio [-pi/2, pi/2]: error (el circuito no es valido ahi)
 //     - Rango de trabajo (+-60º): error relativo < ERR_MAX (5 %)
 //     - Fuera del rango de trabajo el error solo se registra (informativo)
 //   Grupo de cobertura cg_entrada: rangos de X, signo y saturacion de Y.
@@ -36,18 +37,16 @@ class tanh_scoreboard;
       bins bajo        = {[-8191:-2], [2:8191]};          // |x| < 0,5
       bins medio       = {[-16384:-8192], [8192:16384]};  // 0,5 <= |x| <= 1
       bins borde_trab  = {[X_TRAB_MIN:-16385], [16385:X_TRAB_MAX]}; // 1 < |x| <= 60º
-      bins fuera_trab  = {[-25736:X_TRAB_MIN-1], [X_TRAB_MAX+1:25735]}; // hasta pi/2
-      bins extremo     = {[-32768:-25737], [25736:32767]};  // pi/2 < |x| < 2
+      bins fuera_trab  = {[X_DOM_MIN:X_TRAB_MIN-1], [X_TRAB_MAX+1:X_DOM_MAX]}; // hasta pi/2
+      ignore_bins fuera_dominio = {[-32768:X_DOM_MIN-1], [X_DOM_MAX+1:32767]};
     }
     cx_signo_rango: cross cp_signo, cp_rango {
       ignore_bins cero = binsof(cp_signo.cero);
     }
     cp_y: coverpoint y_val {
-      bins sat_neg  = {-32768};
-      bins negativa = {[-32767:-1]};
+      bins negativa = {[-32768:-1]};
       bins cero     = {0};
-      bins positiva = {[1:32766]};
-      bins sat_pos  = {32767};
+      bins positiva = {[1:32767]};
     }
   endgroup
 
@@ -83,17 +82,22 @@ class tanh_scoreboard;
     if (dif > max_dif_excel[id]) max_dif_excel[id] = dif;
     err = tr.err_rel();
 
+    // ---- Dominio de entrada ----
+    tb_report::check(id, en_dominio(tr.x), "SCB",
+      $sformatf("X = %0d dentro del dominio [-pi/2, pi/2]", tr.x));
+
     // ---- Comparacion con la hoja Excel (Tests 01 y 03) ----
     if (id == 1 || id == 3)
       tb_report::check(id, dif <= EXCEL_TOL, "SCB",
-        $sformatf("X = %0d: |Y - Excel| = %0d LSB (max %0d)", tr.x, dif, EXCEL_TOL));
+        $sformatf("X = %0d: |Y - Excel| = %0d codigos Q2.14 = %0.2f LSB de 2^-%0d (max %0d)",
+                  tr.x, dif, real'(dif)/LSB_AF, AF, EXCEL_TOL_AF));
 
     if (excel_fichero.exists(int'(tr.x))) begin
       int d2 = int'(tr.y) - excel_fichero[int'(tr.x)];
       if (d2 < 0) d2 = -d2;
       tb_report::check(id, d2 <= EXCEL_TOL, "SCB",
-        $sformatf("Muestra del fichero Excel X = %0d: Y = %0d, Excel = %0d (|dif| = %0d LSB)",
-                  tr.x, tr.y, excel_fichero[int'(tr.x)], d2));
+        $sformatf("Muestra del fichero Excel X = %0d: Y = %0d, Excel = %0d (|dif| = %0.2f LSB de 2^-%0d)",
+                  tr.x, tr.y, excel_fichero[int'(tr.x)], real'(d2)/LSB_AF, AF));
     end
 
     // ---- Precision ----
@@ -123,7 +127,7 @@ class tanh_scoreboard;
       tb_report::info("SCB", $sformatf("Test %02d: sin resultados", id), 0);
       return;
     end
-    tb_report::info("SCB", $sformatf("Test %02d: %0d resultados | max |Y-Excel| = %0d LSB | error max rango trabajo = %0.3f %% | fuera del rango: error max = %0.2f %%, %0d muestras >= 5 %%",
+    tb_report::info("SCB", $sformatf("Test %02d: %0d resultados | max |Y-Excel| = %0d codigos Q2.14 | error max rango trabajo = %0.3f %% | fuera del rango: error max = %0.2f %%, %0d muestras >= 5 %%",
                     id, n_res[id], max_dif_excel[id], 100.0*max_err_trab[id],
                     100.0*max_err_fuera[id], n_fuera_5pc[id]), 0);
   endfunction
