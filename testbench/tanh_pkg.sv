@@ -1,17 +1,4 @@
-//============================================================================
-// tanh_pkg.sv  -  Paquete de verificacion del circuito tanh (arquitectura serie)
-//
-//   Contiene:
-//     - Parametros de la verificacion (un unico punto de configuracion)
-//     - tb_report    : mensajes de depuracion y recuento de resultados por TestID
-//     - Modelos de referencia:
-//         modelo_serie() : modelo entero bit a bit de la arquitectura serie
-//         modelo_excel() : reproduce la hoja Excel 'Truncar resultados parciales 8'
-//     - Clases: tanh_transaction, tanh_driver, tanh_monitor, tanh_scoreboard
-//
-//   Orden de compilacion: tanh_pkg.sv -> tanh_if.sv -> tanh_serie.sv
-//                         -> tanh_test.sv -> tb_top.sv
-//============================================================================
+
 `timescale 1ns/1ps
 
 package tanh_pkg;

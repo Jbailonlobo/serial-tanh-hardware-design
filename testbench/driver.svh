@@ -1,9 +1,4 @@
-//============================================================================
-// driver.svh  -  Driver: aplica estimulos al DUT a traves de la interfaz
-//   X y EnaData se manejan con el clocking block drv_cb (2 ns tras el flanco,
-//   el DUT los muestrea en el flanco siguiente). ResetN es asincrono y se
-//   maneja directamente, entre flancos.
-//============================================================================
+
 class tanh_driver;
 
   virtual tanh_if vif;

@@ -1,22 +1,4 @@
-//============================================================================
-// tanh_if.sv  -  Interfaz del circuito tanh (Figura 3) con aserciones
-//
-//   drv_cb : el driver aplica X y EnaData 2 ns despues del flanco
-//   mon_cb : el monitor muestrea justo antes del flanco (#1step)
-//
-//   Aserciones concurrentes (los fallos se cuentan en el test en curso):
-//     A1  DataValid dura exactamente un ciclo
-//     A2  Peticion con el circuito libre -> resultado exactamente LAT ciclos
-//         despues, sin DataValid intermedio
-//     A3  Con DataValid = 0, Y conserva su valor
-//     A4  DataValid solo aparece LAT ciclos despues de una captura
-//         (no hay resultados espontaneos)
-//     A5  Tras el reset, Y y DataValid nunca valen X/Z
-//
-//   Nota sobre el muestreo: el valor de EnaData visto en el flanco de captura
-//   y el de DataValid visto LAT+1 flancos despues (DataValid se activa en el
-//   flanco LAT y se muestrea en el LAT+1).
-//============================================================================
+
 `timescale 1ns/1ps
 
 interface tanh_if (input logic Clk);

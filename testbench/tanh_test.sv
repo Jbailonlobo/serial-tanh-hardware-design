@@ -1,12 +1,4 @@
-//============================================================================
-// tanh_test.sv  -  Test: ejecuta el plan de pruebas (Tests 01 - 08)
-//   Usa el driver para aplicar estimulos; el monitor y el scoreboard comprueban
-//   automaticamente cada resultado. Cada test añade ademas sus criterios
-//   propios (numero de resultados, valores esperados, tiempos).
-//
-//   Plusargs:  +VERB=<0..3>          nivel de mensajes (por defecto 1)
-//              +EXCEL=<fichero>      muestras de la hoja Excel
-//============================================================================
+
 `timescale 1ns/1ps
 
 program automatic tanh_test (tanh_if vif); //definimos testbench
@@ -223,7 +215,106 @@ program automatic tanh_test (tanh_if vif); //definimos testbench
     comprobar_resultados(8, n0, N_RAND);
     sb.resumen_test(8);
   endtask
+  
+  // --------------------------------------------------------------------------
+  // TEST 09 - Error por angulo en x en [-pi/3, +pi/3] (+-60 grados), pasos de 0,1 rad
+  // --------------------------------------------------------------------------
+  task automatic test09();
+    real x;
+    logic signed [15:0] xin;
+    logic signed [15:0] enviadas[$];
+    int  n0 = mon.n_resultados, n = 0;
 
+    tb_report::set_test(9, "Error por angulo en [-pi/3, pi/3] (+-60 grados, pasos de 0,1 rad) frente a tanh(x)");
+    for (int k = 0; ; k++) begin
+      x = -PI/3.0 + 0.1*k;
+      if (x > PI/3.0) x = PI/3.0;
+      xin = 16'($rtoi($floor(x * ESCALA)));        // cuantizacion como en Excel
+      enviadas.push_back(xin);
+      drv.enviar(xin);
+      drv.esperar(LAT);
+      n++;
+      if (x >= PI/3.0) break;
+    end
+    drv.esperar(3);
+    comprobar_resultados(9, n0, n);
+
+    // Cada resultado corresponde, en orden, a la X enviada
+    if (mon.n_resultados - n0 == n)
+      for (int i = 0; i < n; i++)
+        tb_report::check(9, resultado(n - 1 - i).x == enviadas[i], "TEST",
+          $sformatf("Resultado %0d corresponde a X = %0d (esperado %0d)",
+                    i, resultado(n - 1 - i).x, enviadas[i]));
+
+    sb.resumen_test(9);
+    //sb.tabla_errores(9);                           // tabla por angulo (en el scoreboard)
+  endtask
+  
+    // --------------------------------------------------------------------------
+  // TEST 09 - Precision en x en [-pi/3, +pi/3], pasos de 0,1 rad
+  // --------------------------------------------------------------------------
+/*  task automatic test09();
+    real x, xq, y_dut, y_ref, err;
+    logic signed [15:0] xin;
+    int  n0 = mon.n_resultados, n = 0, n_falla = 0;
+    // datos para la tabla
+    real t_x[$], t_y[$], t_ref[$], t_err[$];
+
+    tb_report::set_test(1, "Precision en [-pi/3, pi/3] (pasos de 0,1 rad) frente a Excel");
+    for (int k = 0; ; k++) begin
+      x = -PI/3.0 + 0.1*k;
+      if (x > PI/3.0) x = PI/3.0;
+      xin = 16'($rtoi($floor(x * ESCALA)));        // cuantizacion como en Excel
+      drv.enviar(xin);
+      drv.esperar(LAT);
+
+      // --- muestra para la tabla (Y se mantiene hasta el siguiente resultado)
+      xq    = real'(xin) / ESCALA;                  // X realmente aplicada
+      y_dut = real'($signed(vif.Y)) / ESCALA;       // <-- ajusta "vif" si tu handle se llama distinto
+      y_ref = $tanh(xq);
+      err   = (y_ref != 0.0) ? (y_dut - y_ref) / y_ref : (y_dut - y_ref);
+      if (err < 0.0) err = -err;
+      t_x.push_back(xq); t_y.push_back(y_dut); t_ref.push_back(y_ref); t_err.push_back(err);
+
+      n++;
+      if (x >= PI/3.0) break;
+    end
+    drv.esperar(3);
+    comprobar_resultados(1, n0, n);
+    sb.resumen_test(1);
+
+    // --- Tabla de resultados por angulo --------------------------------------
+    $display("");
+    $display("  TEST 01 - Error por angulo (umbral 5 %%)");
+    $display("  +-----+----------+----------+------------+------------+----------+--------+");
+    $display("  |  #  |  x (rad) |  x (deg) |   Y DUT    | tanh(x)    | error %%  | estado |");
+    $display("  +-----+----------+----------+------------+------------+----------+--------+");
+    foreach (t_x[i]) begin
+      bit falla = (t_err[i] > 0.05);
+      if (falla) n_falla++;
+      $display("  | %3d | %8.4f | %8.2f | %10.6f | %10.6f | %8.3f | %s |",
+               i, t_x[i], t_x[i]*180.0/PI, t_y[i], t_ref[i], 100.0*t_err[i],
+               falla ? "FALLA " : "  OK  ");
+    end
+    $display("  +-----+----------+----------+------------+------------+----------+--------+");
+
+    // --- Resumen: solo los angulos que fallan ---------------------------------
+    if (n_falla == 0)
+      $display("  Ningun angulo supera el 5 %% de error (%0d puntos).", n);
+    else begin
+      $display("  %0d de %0d angulos superan el 5 %%:", n_falla, n);
+      foreach (t_x[i])
+        if (t_err[i] > 0.05)
+          $display("    -> x = %8.4f rad (%7.2f grados): error = %0.2f %%",
+                   t_x[i], t_x[i]*180.0/PI, 100.0*t_err[i]);
+    end
+    $display("");
+
+    if (sb.n_fuera_5pc.exists(1) && sb.n_fuera_5pc[1] > 0)
+      tb_report::anotar(1, $sformatf("error < 5 %% solo en +-60 grados; %0d puntos fuera de ese rango superan el 5 %% (max %0.1f %%)",
+                                     sb.n_fuera_5pc[1], 100.0*sb.max_err_fuera[1]));
+  endtask
+*/
   // --------------------------------------------------------------------------
   // Secuencia principal
   // --------------------------------------------------------------------------
@@ -249,6 +340,7 @@ program automatic tanh_test (tanh_if vif); //definimos testbench
     test05();
     test06();
     test08();
+    test09();
 
     drv.esperar(5);
     $display("");

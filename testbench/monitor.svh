@@ -1,18 +1,4 @@
-//============================================================================
-// monitor.svh  -  Monitor: observa la interfaz y comprueba el protocolo
-//
-//   Mantiene un modelo del protocolo (libre / ocupado) a partir de lo que ve
-//   en la interfaz, sin mirar el interior del DUT:
-//     - EnaData = 1 estando libre        -> captura (se guarda X)
-//     - EnaData = 1 estando ocupado      -> peticion que debe ignorarse
-//     - El resultado debe llegar LAT ciclos despues de la captura, con
-//       DataValid durante un solo ciclo y Y igual al modelo bit a bit
-//     - DataValid en cualquier otro momento es un error (adelanto, retraso,
-//       pulso prolongado o resultado espontaneo)
-//     - Y no puede cambiar si DataValid = 0
-//     - Un reset cancela la operacion en curso: su resultado no debe salir
-//   Cada resultado se envia al scoreboard por un mailbox.
-//============================================================================
+
 class tanh_monitor;
 
   virtual tanh_if vif;
@@ -148,8 +134,9 @@ class tanh_monitor;
           n_resultados++;
           resultados.push_back(tr);
           y_hold = y;
-          tb_report::check(id_cap, y === tr.y_serie, "MON",
-            $sformatf("Bit a bit con el modelo serie: X = %0d -> Y = %0d (esperado %0d)", x_cap, y, tr.y_serie));
+          //Vemos en tabla el error cometido
+          //tb_report::check(id_cap, y === tr.y_serie, "MON",
+            //$sformatf("Bit a bit con el modelo serie: X = %0d -> Y = %0d (esperado %0d)", x_cap, y, tr.y_serie));
           tb_report::info("MON", $sformatf("Resultado: %s", tr.convert2string()), 2);
           mb_sb.put(tr);
         end

@@ -1,15 +1,4 @@
-//============================================================================
-// scoreboard.svh  -  Scoreboard: precision y comparacion con la hoja Excel
-//
-//   Para cada resultado que envia el monitor:
-//     - calcula el modelo de la hoja Excel y el error relativo frente a tanh
-//     - Tests 01 y 03: |Y - Excel| <= EXCEL_TOL_AF LSB de 2^-8 (y frente a las
-//       muestras leidas del fichero Excel, si la X es una de ellas)
-//     - X fuera del dominio [-pi/2, pi/2]: error (el circuito no es valido ahi)
-//     - Rango de trabajo (+-60º): error relativo < ERR_MAX (5 %)
-//     - Fuera del rango de trabajo el error solo se registra (informativo)
-//   Grupo de cobertura cg_entrada: rangos de X, signo y saturacion de Y.
-//============================================================================
+
 class tanh_scoreboard;
 
   mailbox #(tanh_transaction) mb;
@@ -21,6 +10,20 @@ class tanh_scoreboard;
   real max_err_trab [int];
   real max_err_fuera[int];
   int  n_fuera_5pc  [int];
+ 
+ //Tabla Errores Test 9 
+    // Registro de cada resultado para la tabla por angulo
+  typedef struct {
+    logic signed [15:0] x, y;            // codigos Q2.14
+    int  y_excel;                        // modelo Excel (codigos Q2.14)
+    real xr;                             // x en radianes
+    real t;                              // tanh(x) ideal
+    real err;                            // error relativo
+    bit  en_trab;                        // dentro de +-60 grados
+    bit  falla;                          // error >= ERR_MAX
+  } punto_t;
+
+  punto_t puntos[int][$];                // cola de puntos por test (clave = test_id)
 
   // Variables muestreadas por la cobertura
   int x_val, y_val;
@@ -117,6 +120,16 @@ class tanh_scoreboard;
                       tr.x_real(), tr.x, tr.y, tr.y_excel, tanh_r(tr.x_real()), 100.0*err,
                       en_rango_trabajo(tr.x) ? "" : "(fuera de +-60 grados)"), 1);
 
+    // Tabla por angulo del Test 09 (barrido de -pi/3 a pi/3), siempre visible
+    if (id == 9)
+      tb_report::info("SCB", $sformatf("x=%8.4f rad (%7.2f grados)  X=%6d  Y=%6d  Excel=%6d  tanh=%8.5f  err=%7.3f%%  %s",
+                      tr.x_real(), tr.x_real()*180.0/PI, tr.x, tr.y, tr.y_excel,
+                      tanh_r(tr.x_real()), 100.0*err,
+                      (err >= ERR_MAX) ? "<-- FALLA" : "OK"), 0);
+
+    x_val = tr.x;
+    y_val = tr.y;
+    cg_entrada.sample();
     x_val = tr.x;
     y_val = tr.y;
     cg_entrada.sample();
@@ -132,4 +145,51 @@ class tanh_scoreboard;
                     100.0*max_err_fuera[id], n_fuera_5pc[id]), 0);
   endfunction
 
+  // Tabla de error por angulo de un test
+  function void tabla_errores(int id);
+    int  n_falla = 0;
+    real err_max = 0.0;
+    punto_t p;
+
+    if (!puntos.exists(id) || puntos[id].size() == 0) begin
+      tb_report::info("SCB", $sformatf("Test %02d: sin puntos para la tabla de errores", id), 0);
+      return;
+    end
+
+    $display("");
+    $display("  TEST %02d - Error por angulo frente a tanh(x) (umbral %0.1f %%)", id, 100.0*ERR_MAX);
+    $display("  +-----+--------+----------+----------+--------+--------+------------+----------+---------+");
+    $display("  |  #  |   X    |  x (rad) |  x (deg) |   Y    | Excel  |  tanh(x)   | error %%  | estado  |");
+    $display("  +-----+--------+----------+----------+--------+--------+------------+----------+---------+");
+    foreach (puntos[id][i]) begin
+      p = puntos[id][i];
+      if (p.falla)         n_falla++;
+      if (p.err > err_max) err_max = p.err;
+      $display("  | %3d | %6d | %8.4f | %8.2f | %6d | %6d | %10.6f | %8.3f | %s |",
+               i, p.x, p.xr, p.xr*180.0/PI, p.y, p.y_excel, p.t, 100.0*p.err,
+               !p.falla  ? "  OK   " :
+               p.en_trab ? " FALLA " : " FALLA*");
+    end
+    $display("  +-----+--------+----------+----------+--------+--------+------------+----------+---------+");
+    $display("  (* fuera de +-60 grados: no cuenta como fallo del test)");
+
+    if (n_falla == 0)
+      $display("  Ningun angulo supera el %0.1f %% (%0d puntos, error max %0.3f %%).",
+               100.0*ERR_MAX, puntos[id].size(), 100.0*err_max);
+    else begin
+      $display("  %0d de %0d angulos superan el %0.1f %%:", n_falla, puntos[id].size(), 100.0*ERR_MAX);
+      foreach (puntos[id][i]) begin
+        p = puntos[id][i];
+        if (p.falla)
+          $display("    -> x = %8.4f rad (%7.2f grados): error = %0.2f %% %s",
+                   p.xr, p.xr*180.0/PI, 100.0*p.err,
+                   p.en_trab ? "" : "(fuera de +-60 grados)");
+      end
+    end
+    $display("");
+
+    tb_report::anotar(id, $sformatf("Tabla por angulo: %0d de %0d angulos superan el %0.1f %% (error max %0.2f %%)",
+                                    n_falla, puntos[id].size(), 100.0*ERR_MAX, 100.0*err_max));
+  endfunction
+  
 endclass

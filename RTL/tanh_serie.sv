@@ -1,53 +1,4 @@
-//============================================================================
-// tanh_serie.sv  -  Calculo de tanh(X) por Serie de Taylor. Arquitectura SERIE
-//
-//   tanh(x) ~ x + a3*x^3 + a5*x^5 + a7*x^7
-//
-//   Formatos (version de recursos reducidos):
-//     X, Y, Salida : 16 bits CA2, Q2.14
-//     Coeficientes : Q1.7 truncados (a3=-43/128, a5=17/128, a7=-7/128),
-//                    ampliados a Q2.14 sin cambiar su valor (junto con la
-//                    constante 1, que no cabe en Q1.7 con signo)
-//     Aux_D, Temp  : 14 bits CA2, Q6.8  ((pi/2)^7 ~ 23,6 < 32)
-//     Producto     : Q6.8 x Q2.14 = Q8.22 (30 bits) -> truncado (floor) a Q6.8
-//     Suma         : Aux_D (Q6.8 -> Q6.14) + Salida (Q2.14 -> Q6.14) = Q7.14,
-//                    se guarda en Q2.14 (las sumas parciales caben para
-//                    |x| <= pi/2)
-//
-//   Dominio de entrada: X en [-pi/2, +pi/2] (intervalo del manual). Fuera de
-//   el, las potencias desbordan Q6.8 y el resultado no es valido.
-//
-//   El termino lineal X se carga en Salida con sus 14 bits fraccionarios en
-//   el ciclo de captura; si se sumara desde Aux_D (Q6.8) perderia 6 bits y el
-//   error relativo para |x| pequeño superaria el 5 %.
-//
-//   Polaridad de las señales de control:
-//     Start     : 0 -> X (Q6.8)       1 -> producto del multiplicador
-//     Load      : 0 -> Temp           1 -> salida del mux Start
-//     Ena_1     : 0 -> carga Aux_D    1 -> Aux_D conserva su valor
-//     Ena_2     : 0 -> Salida<=Salida+Aux_D   1 -> Salida conserva su valor
-//     Load_Temp : 1 -> Temp <= Aux_D  0 -> Temp conserva su valor
-//     Sel_1     : 0 -> X              1 -> coeficiente (Sel_2)
-//     Sel_2     : 00 -> 1, 01 -> a3, 10 -> a5, 11 -> a7
-//
-//   Secuencia (N = 4 terminos): ciclo 0 de captura + 13 ciclos de calculo
-//     C0  ESPERA, EnaData=1 : X_reg<=X ; Salida <= X ; Aux_D, Temp <= 0
-//     C1  Aux_D <= X (Q6.8)
-//     C2  Aux_D <= X^2
-//     C3  Aux_D <= X^3
-//     C4  Aux_D <= a3*X^3   ; Temp <= X^3
-//     C5  Aux_D <= Temp(X^3); Salida <= X + a3X^3
-//     C6  Aux_D <= X^4
-//     C7  Aux_D <= X^5
-//     C8  Aux_D <= a5*X^5   ; Temp <= X^5
-//     C9  Aux_D <= Temp(X^5); Salida <= ... + a5X^5
-//     C10 Aux_D <= X^6
-//     C11 Aux_D <= X^7
-//     C12 Aux_D <= a7*X^7   ; Temp <= X^7
-//     C13 Aux_D <= X        ; Salida <= ... + a7X^7 ; Y <= resultado ; DataValid
-//
-//   En general: 4*N_TERMS - 3 ciclos de calculo tras el flanco de captura.
-//============================================================================
+
 `timescale 1ns/1ps
 
 module tanh_serie #(
@@ -147,7 +98,7 @@ module tanh_serie #(
   // Salida (Ena_2 activo a nivel bajo). En la captura se carga X en Q2.14.
   always_ff @(posedge Clk or negedge ResetN)
     if (!ResetN)     Salida <= '0;
-    else if (Clr)    Salida <= X;
+    else if (Clr)    Salida <= '0;
     else if (!Ena_2) Salida <= Suma[15:0];       // Q7.14 -> Q2.14
 
   // ---------------- Unidad de control --------------------------------------
@@ -185,7 +136,10 @@ module tanh_serie #(
     if (estado == CALCULO) begin
       if (c == 1) begin                       // Aux_D <= X
         Start = 1'b0; Ena_1 = 1'b0;
-      end else if (c == 2 || c == 3) begin    // Aux_D <= X^2, X^3
+      end else if (c == 2 ) begin    // Aux_D <= X^2, X^3
+        Ena_1 = 1'b0;
+        Ena_2 = 1'b0;
+      end else if (c == 3 ) begin    // Aux_D <= X^2, X^3
         Ena_1 = 1'b0;
       end else begin
         case (fase)

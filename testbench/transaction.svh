@@ -1,8 +1,4 @@
-//============================================================================
-// transaction.svh  -  Transaccion: una operacion completa del circuito tanh
-//   El driver usa 'x' (y 'espera'); el monitor rellena captura, resultado y
-//   latencia; el scoreboard añade la comparacion con Excel y el error.
-//============================================================================
+
 class tanh_transaction;
 
   // ---- Estimulo ----
