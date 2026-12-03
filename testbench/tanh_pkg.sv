@@ -1,196 +1,189 @@
-
+// 1 ns es la unidad de tiempo: un #1 sin unidad significa esperar 1 ns.
+// 1 ps es la precision con la que el simulador representa esos tiempos.
 `timescale 1ns/1ps
+
+// Agrupamos las declaraciones comunes del banco de pruebas: constantes, funciones, tipos y clases relacionadas.
+// Un fichero por clase y un package para reunir las clases relacionadas.
 
 package tanh_pkg;
 
-  // ------------------------------------------------------------------------
-  // Parametros
-  // ------------------------------------------------------------------------
-  parameter int    N_TERMS   = 4;                // terminos de la serie
-  parameter int    X_frac        = 14;               // bits fraccionarios de X, Y y Salida (Q2.14)
-  parameter int    nInt_Aux_D        = 6;                // bits enteros de Aux_D / Temp (Q6.8)
-  parameter int    nFrac_Aux_D        = 8;                // bits fraccionarios de Aux_D / Temp y de la hoja Excel '8'
-  parameter int    nFrac_Coeff        = 7;                // bits fraccionarios de los coeficientes (Q1.7)
-  parameter int    LAT       = 4*N_TERMS - 3;    // ciclos de calculo (13)
-  parameter real   T_CLK     = 50.0;             // 20 MHz
-  parameter real   PI        = 3.14159265358979;
-  parameter real   X_TRABAJO = 60.0*PI/180.0;    // rango de trabajo: +-60 grados
-  parameter real   X_DOMINIO = PI/2.0;           // dominio de entrada: +-pi/2
-  parameter real   ERR_MAX   = 0.05;             // error relativo maximo (5 %)
-  parameter int    EXCEL_TOL_nFrac_Aux_D = 2;             // diferencia maxima con Excel, en LSB de 2^-nFrac_Aux_D
-  parameter int    N_RAND    = 100;              // transacciones aleatorias (Test 08)
-  parameter int    SEMILLA   = 2026;
-  parameter string EXCEL_FILE_DEF = "excel_muestras.txt";
+  // Numero de pruebas del banco. Los identificadores van de 1 a 9. Usamos esta constante al dimensionar los contadores
+  // y al recorrer el informe para que los Test 08 y 09 tengan sus propios resultados, igual que los anteriores.
+  localparam int N_TESTS = 9;
 
-  localparam real ESCALA    = 2.0**X_frac;           // 16384
-  localparam int  LSB_nFrac_Aux_D    = 2**(X_frac - nFrac_Aux_D);      // 1 LSB de 2^-nFrac_Aux_D en codigos Q2.14 (64)
-  localparam int  EXCEL_TOL = EXCEL_TOL_nFrac_Aux_D * LSB_nFrac_Aux_D;
+  // Numero de bits fraccionarios de los registros Aux_D y Temp. Con 6 bits enteros, incluido el signo, FRAC_AUX=8 da Q6.8:14 bits totales y una resolucion de 2^-8.
+  // El top pasa este valor al DUT y el modelo del scoreboard lo utiliza para reproducir la misma precision aritmetica.
+  parameter int FRAC_AUX = 8;
 
-  // Codigos que delimitan el rango de trabajo y el dominio (floor, como en Excel)
-  localparam int X_TRAB_MAX = $rtoi($floor( X_TRABAJO*ESCALA));   //  17157
-  localparam int X_TRAB_MIN = $rtoi($floor(-X_TRABAJO*ESCALA));   // -17158
-  localparam int X_DOM_MAX  = $rtoi($floor( X_DOMINIO*ESCALA));   //  25735
-  localparam int X_DOM_MIN  = $rtoi($floor(-X_DOMINIO*ESCALA));   // -25736
+  // Periodos de reloj desde la captura de X hasta la publicacion del resultado con DataValid=1.
+  // Corresponde a los 13 ciclos de calculo de nuestra arquitectura. El monitor y las aserciones comprueban este tiempo.
+  parameter int LATENCIA = 13;
 
-  // ------------------------------------------------------------------------
-  // tb_report: mensajes y recuento de comprobaciones por TestID
-  // ------------------------------------------------------------------------
-  class tb_report;
-    static int    verbosity = 1;          // 0: solo errores, 1: normal, 2: detalle, 3: depuracion
-    static int    cur_test  = 0;
-    static string nombre [int];
-    static int    n_chk  [int];
-    static int    n_err  [int];
-    static int    n_asert[int];
-    static string nota   [int];
+  // El enunciado especifica un reloj de 20 MHz: T = 1/f = 50 ns. El top cambia Clk cada T/2 = 25 ns. Usamos time porque el parametro representa una duracion.
+  parameter time PERIODO = 50ns;    // 20 MHz
 
-    static function void set_test(int id, string desc);
-      cur_test   = id;
-      nombre[id] = desc;
-      if (!n_chk.exists(id))   n_chk[id]   = 0;
-      if (!n_err.exists(id))   n_err[id]   = 0;
-      if (!n_asert.exists(id)) n_asert[id] = 0;
-      $display("");
-      $display("==================================================================");
-      $display("[%0t] TEST %02d : %s", $time, id, desc);
-      $display("==================================================================");
-    endfunction
+  // Constante real para convertir los angulos del barrido: radianes = grados * PI / 180.
+  parameter real PI = 3.141592653589793;
 
-    static function void info(string comp, string msg, int lvl = 1);
-      if (lvl <= verbosity) $display("[%0t] [%-4s] %s", $time, comp, msg);
-    endfunction
+  // Umbral de error relativo de los Test 01 y 09: |Y_DUT - tanh(x)| / |tanh(x)| < 0.05, es decir, menor del 5 %.
+  // En x=0 se comprueba Y=0 por separado para evitar dividir entre cero. En el Test 08 medimos el error exterior,
+  // pero superar este umbral no hace fallar esa prueba porque sus entradas estan fuera del rango de trabajo.
+  parameter real LIMITE_ERROR = 0.05;
 
-    // Registra una comprobacion del test 'id'
-    static function void check(int id, bit ok, string comp, string msg);
-      n_chk[id]++;
-      if (!ok) begin
-        n_err[id]++;
-        $error("[%0t] [%-4s] TEST %02d FALLO: %s", $time, comp, id, msg);
-      end else
-        info(comp, {"OK  ", msg}, 2);
-    endfunction
+  // Numero de entradas aleatorias del Test 03 por defecto. Complementan el barrido y las entradas dirigidas.
+  parameter int N_ALEATORIAS = 100;
 
-    static function void fallo_asercion(string nombre_as, string msg);
-      n_chk[cur_test]++;
-      n_err[cur_test]++;
-      n_asert[cur_test]++;
-      $error("[%0t] [ASR ] TEST %02d ASERCION %s: %s", $time, cur_test, nombre_as, msg);
-    endfunction
+  // Numero de entradas aleatorias del Test 09 por defecto. Se generan dentro del rango de trabajo de +/-60 grados.
+  // Esta cantidad es independiente de las 100 aleatorias del Test 03. +N_RANDOM_PRECISION permite cambiarla al simular.
+  parameter int N_ALEATORIAS_PRECISION = 1000;
 
-    static function void anotar(int id, string msg);
-      nota[id] = msg;
-    endfunction
+  // Semilla del generador de entradas aleatorias. Mantenerla permite repetir la secuencia en las mismas condiciones de simulacion y reproducir un fallo para depurarlo.
+  parameter int SEMILLA = 2026;
 
-    static function int errores_totales();
-      int t = 0;
-      foreach (n_err[i]) t += n_err[i];
-      return t;
-    endfunction
+  // Semilla propia del Test 09. Su secuencia no depende de cuantas entradas aleatorias se hayan generado en el Test 03.
+  parameter int SEMILLA_PRECISION = 2027;
 
-    static function void informe_final();
-      $display("");
-      $display("==================================================================");
-      $display(" INFORME FINAL DE LA VERIFICACION");
-      $display("==================================================================");
-      $display(" Test | Comprob. | Errores | Aserc. | Resultado | Descripcion");
-      $display("------+----------+---------+--------+-----------+-----------------");
-      foreach (nombre[id])
-        $display("  %02d  | %8d | %7d | %6d |   %s   | %s", id, n_chk[id], n_err[id],
-                 n_asert[id], (n_err[id] == 0 && n_chk[id] > 0) ? "PASA " : "FALLA", nombre[id]);
-      $display("------------------------------------------------------------------");
-      foreach (nota[id]) $display(" Nota test %02d: %s", id, nota[id]);
-      $display(" Errores totales: %0d", errores_totales());
-      $display("==================================================================");
-    endfunction
-  endclass
+  // Intervalo angular elegido para el barrido de trabajo.
+  // Los grados se convierten a radianes antes de codificarlos.
+  localparam int GRADOS_MIN = -60;
+  localparam int GRADOS_MAX = 60;
 
-  // ------------------------------------------------------------------------
-  // Modelos de referencia
-  // ------------------------------------------------------------------------
-  function automatic real coef_real(int k);
-    case (k)
-      0: return  1.0;
-      1: return -1.0/3.0;
-      2: return  2.0/15.0;
-      3: return -17.0/315.0;
-      4: return  62.0/2835.0;
-      5: return -1382.0/155925.0;
-      default: return 0.0;
-    endcase
-  endfunction
+  // Separacion entre los angulos del barrido:-60, -58, -56, ..., 58, 60 grados.
+  localparam int PASO_GRADOS = 2;
 
-  // Coeficiente cuantizado en Q1.nFrac_Coeff (INT() de Excel = floor), en codigo Q1.nFrac_Coeff
-  function automatic longint coef_q(int k);
-    return longint'($floor(coef_real(k) * (2.0**nFrac_Coeff)));
-  endfunction
+  // Numero de muestras incluyendo ambos extremos: (60 - (-60))/2 + 1 = 61.
+  // Lo calculamos a partir del intervalo y del paso para mantener coherente el recuento esperado si modificamos el barrido.
+  localparam int N_MUESTRAS_PRECISION = (GRADOS_MAX-GRADOS_MIN)/PASO_GRADOS + 1;
 
-  // Reproduce el desbordamiento de un registro CA2 de 'n' bits
-  function automatic longint ajustar(longint v, int n);
-    longint m = longint'(1) << n;
-    v = v & (m - 1);
-    return (v >= (m >> 1)) ? v - m : v;
-  endfunction
+  // Limites angulares del dominio general. El Test 08 recorre desde -90 hasta -62 y desde +62 hasta +90, cada 2 grados.
+  // Los valores en grados solo preparan el estimulo. La referencia matematica utiliza el X realmente cuantificado a Q2.14.
+  localparam int GRADOS_DOMINIO_MIN = -90;
+  localparam int GRADOS_DOMINIO_MAX = 90;
 
-  // Modelo entero bit a bit de la arquitectura serie (Aux_D y Temp en Q6.8):
-  //   Salida <= X (Q2.14) en la captura; potencias por productos sucesivos
-  //   Q6.8 x Q2.14 truncados (floor) a Q6.8; sumas en Q2.14
-  function automatic logic signed [15:0] modelo_serie(logic signed [15:0] x);
-    longint xi  = x;
-    longint s   = xi;                                    // Salida = X
-    longint aux = ajustar(xi >>> (X_frac - nFrac_Aux_D), nInt_Aux_D + nFrac_Aux_D);    // X en Q6.8
-    longint tmp;
-    aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);           // X^2
-    aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);           // X^3
-    for (int k = 1; k < N_TERMS; k++) begin
-      tmp = aux;
-      aux = ajustar((aux * (coef_q(k) <<< (X_frac - nFrac_Coeff))) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);  // a_k x^(2k+1)
-      s   = ajustar(s + (aux <<< (X_frac - nFrac_Aux_D)), 16);                        // Salida += Aux_D
-      aux = tmp;
-      if (k < N_TERMS - 1) begin
-        aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);       // x^(2k+2)
-        aux = ajustar((aux * xi) >>> X_frac, nInt_Aux_D + nFrac_Aux_D);       // x^(2k+3)
-      end
+  // Hay 15 angulos a cada lado y dos codigos adicionales justo fuera de +/-60 grados: 15 + 15 + 2 = 32 entradas.
+  localparam int N_MUESTRAS_EXTERIOR = (GRADOS_MIN-GRADOS_DOMINIO_MIN)/PASO_GRADOS + (GRADOS_DOMINIO_MAX-GRADOS_MAX)/PASO_GRADOS + 2;
+
+  // Limites del dominio general [-PI/2, +PI/2], codificados en Q2.14. Con 14 bits fraccionarios: codigo = floor(x * 2^14).
+  // La restriccion de transaction usa estos limites para generar X.
+  localparam int X_MIN = -25736;    // floor(-pi/2 * 16384)
+  localparam int X_MAX = 25735;
+
+  // Limites codificados del intervalo de trabajo [-60, +60] grados. Se aplica la misma conversion a radianes y cuantificacion:
+  // floor((grados * PI / 180) * 16384). El scoreboard los usa para clasificar las entradas como interiores o exteriores al intervalo de trabajo.
+  localparam int TRABAJO_MIN = -17158;
+  localparam int TRABAJO_MAX = 17157;
+
+  // Vectores del Excel ORIGINAL: hoja Truncar resultados parciales 8 ,
+  // A16:A40, D16:D40 y T16:T40. No proceden del modelo del DUT.
+  localparam int N_VECTORES_EXCEL = 25;
+  localparam int EXCEL_GRADOS[N_VECTORES_EXCEL] = '{
+    -60, -55, -50, -45, -40, -35, -30, -25, -20, -15, -10, -5, 0,
+    5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60
+  };
+  localparam int EXCEL_X[N_VECTORES_EXCEL] = '{
+    -17158, -15728, -14298, -12868, -11439, -10009, -8579, -7149,
+    -5720, -4290, -2860, -1430, 0, 1429, 2859, 4289, 5719, 7148,
+    8578, 10008, 11438, 12867, 14297, 15727, 17157
+  };
+  localparam int EXCEL_Y[N_VECTORES_EXCEL] = '{
+    -12358, -12016, -11482, -10820, -9903, -8985, -7939, -6765,
+    -5592, -4290, -2924, -1494, 0, 1429, 2795, 4161, 5463, 6636,
+    7746, 8792, 9710, 10627, 11289, 11887, 12229
+  };
+
+// Devuelve el nombre de la prueba a partir de su identificador. Centralizamos los nombres para utilizarlos en los informes sin
+// repetir los textos en distintos lugares del banco. Automatic hace que cada llamada tenga sus propios argumentos y variables locales, sin compartirlos con otras llamadas.
+function automatic string descripcion_test(int id);
+
+  // Seleccionamos el texto correspondiente al identificador recibido.
+  case (id)
+    1: return "Precision -60 a +60 grados (paso 2)";
+    2: return "Igualdad exacta con las 25 muestras del Excel";
+    3: return "Aritmetica y caracterizacion de entradas dirigidas/aleatorias";
+    4: return "EnaData controla la captura";
+    5: return "Entrada capturada y peticiones durante ocupacion";
+    6: return "Latencia 13 y capturas cada 14 periodos";
+    7: return "Reset asincrono inicial y durante el calculo";
+    8: return "Caracterizacion dirigida fuera del rango de trabajo";
+    9: return "Precision con entradas aleatorias dentro de +/-60 grados";
+
+    // Contemplamos identificadores distintos de los nueve definidos.
+    default: return "Test desconocido";
+  endcase
+endfunction
+
+// Reunimos los contadores y las funciones de informe en una clase. Sus miembros son static para mantener un registro comun a todo
+// el banco y poder acceder a ellos sin crear un objeto informe.
+class informe;
+
+  // Arrays de nueve contadores, indexados por el identificador del test. Pruebas cuenta comprobaciones realizadas, no ejecuciones completas
+  // de cada test. Y errores cuenta las comprobaciones que han fallado.
+  static int pruebas [1:N_TESTS] = '{default:0};
+  static int errores [1:N_TESTS] = '{default:0};
+
+  // Registra una comprobacion: id identifica el test al que pertenece. Pasa vale 1 si se cumple la condicion y 0 si falla.
+  // Mensaje explica el fallo. Y usar_error selecciona como comunicarlo, si se omite, vale 1.
+  static function void comprobar(
+    int id, bit pasa, string mensaje, bit usar_error = 1
+  );
+
+    // Contamos la comprobacion tanto si pasa como si falla.
+    pruebas[id]++;
+
+    // !pasa significa que la condicion comprobada no se cumple.
+    if (!pasa) begin
+      errores[id]++;
+
+      // $error comunica el fallo al simulador con severidad de error y $display solo imprime el mensaje.
+      // La segunda opcion permite registrar fallos sin emitir $error, para completar el informe cuando interese continuar las pruebas.
+      // En ambos casos el fallo ya queda contado en errores[id].
+      if (usar_error) $error("[TEST %02d] %s", id, mensaje);
+      else $display("[TEST %02d][FALLO] %s", id, mensaje);
     end
-    return s[15:0];
   endfunction
 
-  // Modelo de la hoja Excel 'Truncar resultados parciales 8':
-  //   x_trunc con 14 bits; x^n = INT(x_trunc^n * 2^8)/2^8 ;
-  //   termino = INT(x^n * a_k * 2^8)/2^8
-  function automatic int modelo_excel(logic signed [15:0] x);
-    real xt = real'(x) / ESCALA;
-    real s  = xt;
-    real p, t;
-    for (int k = 1; k < N_TERMS; k++) begin
-      p = $floor((xt ** (2*k+1)) * (2.0**nFrac_Aux_D)) / (2.0**nFrac_Aux_D);
-      t = $floor(p * (real'(coef_q(k)) / (2.0**nFrac_Coeff)) * (2.0**nFrac_Aux_D)) / (2.0**nFrac_Aux_D);
-      s = s + t;
-    end
-    return $rtoi($floor(s * ESCALA + 0.5));   // s*2^14 ya es entero
+  // Imprime la cabecera que permite reconocer el comienzo de una prueba.
+  static function void iniciar(int id, string nombre);
+    $display("\n[TEST %02d] %s", id, nombre);
   endfunction
+endclass
 
-  function automatic real a_real(longint codigo);
-    return real'(codigo) / ESCALA;
-  endfunction
 
-  function automatic real tanh_r(real x);
-    return (x == 0.0) ? 0.0 : ($exp(x) - $exp(-x)) / ($exp(x) + $exp(-x));
-  endfunction
+// Convierte un valor real en radianes al codigo entero de entrada Q2.14. Multiplicamos por 2^14 = 16384 porque hay 14 bits fraccionarios.
+// $floor redondea hacia menos infinito. $rtoi convierte ese resultado, que sigue siendo de tipo real,a un entero.
+function automatic int codigo(real radianes);
+  return $rtoi($floor(radianes * 16384.0));
+endfunction
 
-  function automatic bit en_rango_trabajo(logic signed [15:0] x);
-    return (int'(x) >= X_TRAB_MIN) && (int'(x) <= X_TRAB_MAX);
-  endfunction
 
-  function automatic bit en_dominio(logic signed [15:0] x);
-    return (int'(x) >= X_DOM_MIN) && (int'(x) <= X_DOM_MAX);
-  endfunction
+// Prepara una entrada X a partir de un angulo indicado en grados. Se usa en los barridos y en otras pruebas expresadas en grados.
+// Devuelve el codigo de 16 bits, el driver se encarga de enviarlo.
+function automatic logic signed [15:0] codigo_grados(int grados);
+  real radianes;
+  int codigo_entero;
 
-  // ------------------------------------------------------------------------
-  // Clases de verificacion
-  // ------------------------------------------------------------------------
-  `include "transaction.svh"
-  `include "driver.svh"
-  `include "monitor.svh"
-  `include "scoreboard.svh"
+  // Pasamos de grados a radianes.
+  radianes = real'(grados) * PI / 180.0;
+
+  // Pasamos de radianes al entero que los representa en Q2.14.
+  codigo_entero = codigo(radianes);
+
+  // Devolvemos ese entero expresado en 16 bits.
+  return 16'(codigo_entero);
+endfunction
+
+
+// Definimos accion_t como un tipo enumerado para identificar las acciones que observa el monitor y registrar su cobertura. Usar nombres permite entender el 
+// significado de cada valor: CAPTURA: se acepta una entrada. IGNORADA: una peticion llega mientras el circuito esta ocupado. RESULTADO: se publica una salida.
+// REINICIO: se activa el reset.
+typedef enum int {CAPTURA, IGNORADA, RESULTADO, REINICIO} accion_t;
+
+
+// Mantenemos un fichero por clase, y las agrupamos porque colaboran en el mismo banco de pruebas.
+// El orden permite declarar los tipos antes de utilizarlos: las otras clases utilizan transaction y monitor utiliza scoreboard.
+`include "transaction.svh"
+`include "driver.svh"
+`include "scoreboard.svh"
+`include "monitor.svh"
 
 endpackage

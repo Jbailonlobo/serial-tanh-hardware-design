@@ -1,54 +1,67 @@
+// Una transacción reúne la información de una operación. Se debe crear una instancia nueva con new() para cada captura.
+// Así, el mailbox recibe objetos diferentes y una captura nueva no modifica los datos de una transacción anterior.
+// Esta clase define el objeto, pero crear uno nuevo por captura es responsabilidad del código que la utiliza.
+class transaction;
 
-class tanh_transaction;
+  // Dato de entrada: número de 16 bits con signo. Al ser signed, puede representar valores positivos y negativos. "rand" permite generar un valor 
+  // aleatorio para x cuando se llama a randomize() sobre el objeto. Declararlo rand no lo aleatoriza automáticamente.
+  rand logic signed [15:0] x;
 
-  // ---- Estimulo ----
-  rand bit signed [15:0] x;              // entrada Q2.14
-  rand bit               en_trabajo;     // la muestra cae en el rango de trabajo
-  rand int unsigned      espera;         // ciclos extra de reposo tras el resultado
+  // Dato de salida: también tiene 16 bits y signo. No es rand porque se utiliza para guardar el resultado obtenido del circuito.
+  logic signed [15:0] y;
 
-  // Dominio de entrada [-pi/2, pi/2]; 60 % de las muestras en el rango de trabajo
-  constraint c_rango   { x inside {[X_DOM_MIN:X_DOM_MAX]}; }
-  constraint c_trabajo { en_trabajo dist {1 := 60, 0 := 40};
-                         en_trabajo -> (x inside {[X_TRAB_MIN:X_TRAB_MAX]});
-                        !en_trabajo -> !(x inside {[X_TRAB_MIN:X_TRAB_MAX]}); }
-  constraint c_espera  { espera dist {0 := 70, [1:3] := 30}; }
+  // Identificador del test al que pertenece esta transacción. Permite relacionar los datos y resultados con su prueba.
+  int test_id;
 
-  // ---- Observado / calculado ----
-  int                test_id;
-  logic signed [15:0] y;                 // salida del DUT
-  logic signed [15:0] y_serie;           // modelo bit a bit
-  int                y_excel;            // modelo de la hoja Excel
-  int                ciclo_captura;
-  int                ciclo_resultado;
-  int                latencia;           // ciclos de calculo (debe ser LAT)
+  // ciclo_captura: guarda el ciclo en el que se captura la entrada y latencia: guarda los ciclos que tarda en obtenerse el resultado.
+  int ciclo_captura, latencia;
 
-  function new(logic signed [15:0] x_ini = 0);
-    x = x_ini;
+  // Etiqueta con el ángulo nominal asociado al caso de prueba.
+  int etiqueta_grados;
+
+
+  // Restricción para la generación aleatoria de x. Cuando se llama a randomize(), x debe quedar dentro del intervalo [X_MIN, X_MAX], 
+  // incluyendo ambos extremos. int'(x) convierte x a un entero de 32 bits.
+  // Esta restricción actúa durante randomize(); no impide que otra parte del código asigne directamente otro valor a x.
+  constraint dominio {
+    int'(x) inside {[X_MIN:X_MAX]};
+  }
+
+
+  // Constructor de la clase. Se ejecuta al crear una instancia mediante new().
+  function new();
+
+    // Inicialmente, la transacción no tiene un ángulo indicado, esto lo señalamos dandole el valor 999.
+    etiqueta_grados = 999;
+
   endfunction
 
-  function real x_real();   return a_real(x);  endfunction
-  function real y_real();   return a_real(y);  endfunction
 
-  // Error relativo frente a tanh(x) de la entrada cuantizada
-  function real err_rel();
-    real t = tanh_r(x_real());
-    if (t == 0.0) return 0.0;
-    return (y_real() > t) ? (y_real() - t) / ((t > 0) ? t : -t)
-                          : (t - y_real()) / ((t > 0) ? t : -t);
+  // Devuelve la entrada x expresada como número real. x se interpreta en punto fijo con 14 bits fraccionarios: el entero almacenado representa 
+  // el valor real multiplicado por 2^14 = 16384. Por tanto al dividir por 16384.0, elimina la escala del formato de punto fijo.
+  function real x_real();
+
+    return real'($signed(x)) / 16384.0;
+
   endfunction
 
-  function tanh_transaction copy();
-    copy = new();
-    copy.x = x;  copy.en_trabajo = en_trabajo;  copy.espera = espera;
-    copy.test_id = test_id;  copy.y = y;  copy.y_serie = y_serie;  copy.y_excel = y_excel;
-    copy.ciclo_captura = ciclo_captura;  copy.ciclo_resultado = ciclo_resultado;
-    copy.latencia = latencia;
+
+  // Devuelve la salida y expresada como número real. Aplica la misma conversión de punto fijo que x_real().
+  function real y_real();
+
+    return real'($signed(y)) / 16384.0;
+
   endfunction
 
-  function string convert2string();
-    return $sformatf("T%02d X=%6d (%8.5f) Y=%6d (%8.5f) serie=%6d excel=%6d tanh=%8.5f err=%6.3f%% lat=%0d",
-                     test_id, x, x_real(), y, y_real(), y_serie, y_excel,
-                     tanh_r(x_real()), 100.0*err_rel(), latencia);
+
+  // Muestra un resumen de la transacción en la consola del simulador. Sirve para consultar la entrada, la salida y la latencia.
+  function void mostrar();
+
+    // Muestra el identificador con un mínimo de dos cifras, rellenando con un cero a la izquierda si hace falta.
+    // Tambien muestra el valor de entrada y de salida en decimal. X e Y se imprimen como enteros almacenados en punto fijo.
+    $display("[TR][TEST %02d] X=%0d Y=%0d latencia=%0d",
+             test_id, x, y, latencia);
+
   endfunction
 
 endclass

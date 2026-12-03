@@ -1,195 +1,407 @@
+class scoreboard;
 
-class tanh_scoreboard;
+  mailbox #(transaction) recibidos;
 
-  mailbox #(tanh_transaction) mb;
-  int excel_fichero [int];               // X -> Y leida del fichero de muestras Excel
+  int excel [int];
 
-  // Estadisticas por test
-  int  n_res        [int];
-  int  max_dif_excel[int];
-  real max_err_trab [int];
-  real max_err_fuera[int];
-  int  n_fuera_5pc  [int];
- 
- //Tabla Errores Test 9 
-    // Registro de cada resultado para la tabla por angulo
-  typedef struct {
-    logic signed [15:0] x, y;            // codigos Q2.14
-    int  y_excel;                        // modelo Excel (codigos Q2.14)
-    real xr;                             // x en radianes
-    real t;                              // tanh(x) ideal
-    real err;                            // error relativo
-    bit  en_trab;                        // dentro de +-60 grados
-    bit  falla;                          // error >= ERR_MAX
-  } punto_t;
+  int muestras [1:N_TESTS] = '{default:0};
 
-  punto_t puntos[int][$];                // cola de puntos por test (clave = test_id)
+  int dentro = 0, fuera = 0, fuera_mayor5 = 0;
 
-  // Variables muestreadas por la cobertura
-  int x_val, y_val;
+  int filas_excel = 0, diferentes_excel = 0;
+  real max_error_dentro = 0.0, max_error_fuera = 0.0;
 
-  covergroup cg_entrada;
+  int n_diagnostico = 0, diagnostico_mayor5 = 0;
+  real max_error_diagnostico = 0.0;
+
+  int n_exterior = 0, exterior_mayor5 = 0;
+  real max_error_exterior = 0.0, max_abs_exterior = 0.0;
+
+  int n_aleatorias_precision = 0, aleatorias_cero = 0, aleatorias_mayor5 = 0;
+  real max_error_aleatorio = 0.0, max_abs_aleatorio = 0.0;
+
+  int x_cobertura, y_cobertura, test_cobertura;
+  accion_t accion_cobertura;
+  int fase_cobertura, separacion;
+
+  int fichero;
+
+  transaction tabla_precision[$];
+  transaction tabla_exterior[$];
+  transaction tabla_aleatoria[$];
+
+  covergroup cg_aritmetica;
     option.per_instance = 1;
-    cp_signo: coverpoint x_val {
+
+    cp_x: coverpoint x_cobertura {
+      bins negativo_exterior = {[X_MIN:TRABAJO_MIN-1]};
+      bins negativo_trabajo = {[TRABAJO_MIN:-130]};
+      bins cerca_cero = {[-129:-1], [1:129]};
+      bins cero = {0};
+      bins positivo_trabajo = {[130:TRABAJO_MAX]};
+      bins positivo_exterior = {[TRABAJO_MAX+1:X_MAX]};
+    }
+
+    cp_y: coverpoint y_cobertura {
       bins negativo = {[-32768:-1]};
-      bins cero     = {0};
+      bins cero = {0};
       bins positivo = {[1:32767]};
     }
-    cp_rango: coverpoint x_val {
-      bins un_codigo   = {-1, 1};
-      bins bajo        = {[-8191:-2], [2:8191]};          // |x| < 0,5
-      bins medio       = {[-16384:-8192], [8192:16384]};  // 0,5 <= |x| <= 1
-      bins borde_trab  = {[X_TRAB_MIN:-16385], [16385:X_TRAB_MAX]}; // 1 < |x| <= 60º
-      bins fuera_trab  = {[X_DOM_MIN:X_TRAB_MIN-1], [X_TRAB_MAX+1:X_DOM_MAX]}; // hasta pi/2
-      ignore_bins fuera_dominio = {[-32768:X_DOM_MIN-1], [X_DOM_MAX+1:32767]};
+
+    cp_test: coverpoint test_cobertura {
+      bins prueba[] = {[1:N_TESTS]};
     }
-    cx_signo_rango: cross cp_signo, cp_rango {
-      ignore_bins cero = binsof(cp_signo.cero);
-    }
-    cp_y: coverpoint y_val {
-      bins negativa = {[-32768:-1]};
-      bins cero     = {0};
-      bins positiva = {[1:32767]};
+
+    cp_fronteras_exteriores: coverpoint x_cobertura iff (test_cobertura == 8) {
+      bins extremo_negativo = {X_MIN};
+      bins junto_limite_negativo = {TRABAJO_MIN-1};
+      bins junto_limite_positivo = {TRABAJO_MAX+1};
+      bins extremo_positivo = {X_MAX};
     }
   endgroup
 
-  function new(mailbox #(tanh_transaction) mb);
-    this.mb    = mb;
-    cg_entrada = new();
+  covergroup cg_protocolo;
+    option.per_instance = 1;
+
+    cp_accion: coverpoint accion_cobertura {
+      bins captura = {CAPTURA};
+      bins ignorada = {IGNORADA};
+      bins resultado = {RESULTADO};
+      bins reset = {REINICIO};
+    }
+
+    cp_fase_ocupada: coverpoint fase_cobertura iff (accion_cobertura == IGNORADA) {
+      bins c1 = {1};
+      bins c6 = {6};
+      bins c12 = {12};
+    }
+
+    cp_reset: coverpoint fase_cobertura iff (accion_cobertura == REINICIO) {
+      bins libre = {0};
+      bins c1 = {1};
+      bins c6 = {6};
+      bins c12 = {12};
+    }
+
+    cp_ritmo: coverpoint separacion iff (accion_cobertura == CAPTURA && separacion > 0) {
+      bins minimo = {14};
+      bins con_pausa = {[15:1000000]};
+    }
+  endgroup
+
+  function real tanh_ref(real x);
+    return $tanh(x);
+  endfunction
+
+  function real absoluto(real x);
+    return (x < 0.0) ? -x : x;
+  endfunction
+
+  function int modelo_entero(input logic signed [15:0] x);
+    longint signed potencia, producto, termino, acumulado;
+    int coef;
+
+    potencia = longint'(x) >>> (14 - FRAC_AUX);
+
+    acumulado = potencia <<< (14 - FRAC_AUX);
+
+    for (int n = 2; n <= 7; n++) begin
+      producto = potencia * longint'(x);
+
+      potencia = producto >>> 14;
+
+      if (n == 3 || n == 5 || n == 7) begin
+        case (n)
+          3: coef = -43;
+          5: coef = 17;
+          7: coef = -7;
+          default: coef = 0;
+        endcase
+
+        termino = (potencia * coef) >>> 7;
+
+        acumulado += termino <<< (14 - FRAC_AUX);
+      end
+    end
+    return int'(acumulado);
+  endfunction
+
+  function void registrar_protocolo(accion_t accion, int fase, int intervalo = 0);
+    accion_cobertura = accion;
+    fase_cobertura = fase;
+    separacion = intervalo;
+    cg_protocolo.sample();
+  endfunction
+
+  function void imprimir_cobertura();
+    $display("cg_aritmetica=%0.2f %%", cg_aritmetica.get_inst_coverage());
+    $display("cg_protocolo=%0.2f %%", cg_protocolo.get_inst_coverage());
+  endfunction
+
+  function new(mailbox #(transaction) recibidos);
+    this.recibidos = recibidos;
+    cg_aritmetica = new();
+    cg_protocolo = new();
+    fichero = $fopen("resultados.csv", "w");
+    if (!fichero) $fatal(1, "No se puede crear resultados.csv");
+    $fdisplay(fichero, "test,grados,x_codigo,y_codigo,modelo,excel,diferencia_excel,error_abs,error_rel,ambito,criterio");
   endfunction
 
   task run();
-    fork
-      forever begin
-        tanh_transaction tr;
-        mb.get(tr);
-        procesar(tr);
-      end
-    join_none
+    transaction tr;
+    forever begin
+      recibidos.get(tr);
+      comprobar(tr);
+    end
   endtask
 
-  function void procesar(tanh_transaction tr);
-    int  id  = tr.test_id;
-    int  dif;
-    real err;
+  function void comprobar(transaction tr);
+    int esperado;
+    real ref_y, error_abs, error_rel;
+    bit trabajo;
+    string rel_texto, porcentaje_texto, excel_texto, diferencia_texto, criterio;
+    muestras[tr.test_id]++;
+    esperado = modelo_entero(tr.x);
+    informe::comprobar(tr.test_id, !$isunknown(tr.y) && int'(tr.y) == esperado,
+      $sformatf("modelo entero: X=%0d Y=%0d esperado=%0d", tr.x, tr.y, esperado));
+    ref_y = tanh_ref(tr.x_real());
+    error_abs = absoluto(tr.y_real() - ref_y);
+    error_rel = (tr.x == 0) ? 0.0 : error_abs/absoluto(ref_y);
+    trabajo = int'(tr.x) >= TRABAJO_MIN && int'(tr.x) <= TRABAJO_MAX;
 
-    if (!n_res.exists(id)) begin
-      n_res[id] = 0; max_dif_excel[id] = 0; max_err_trab[id] = 0.0;
-      max_err_fuera[id] = 0.0; n_fuera_5pc[id] = 0;
-    end
-    n_res[id]++;
+    rel_texto = (tr.x == 0) ? "NA" : $sformatf("%0.10f", error_rel);
+    porcentaje_texto = (tr.x == 0) ? "NO DEF." : $sformatf("%0.6f", 100.0*error_rel);
+    excel_texto = "NA";
+    diferencia_texto = "NA";
+    if (tr.x == 0)
+      informe::comprobar(tr.test_id, tr.y === 16'sd0, "X=0 debe producir Y=0");
 
-    tr.y_excel = modelo_excel(tr.x);
-    dif = int'(tr.y) - tr.y_excel;
-    if (dif < 0) dif = -dif;
-    if (dif > max_dif_excel[id]) max_dif_excel[id] = dif;
-    err = tr.err_rel();
-
-    // ---- Dominio de entrada ----
-    tb_report::check(id, en_dominio(tr.x), "SCB",
-      $sformatf("X = %0d dentro del dominio [-pi/2, pi/2]", tr.x));
-
-    // ---- Comparacion con la hoja Excel (Tests 01 y 03) ----
-    if (id == 1 || id == 3)
-      tb_report::check(id, dif <= EXCEL_TOL, "SCB",
-        $sformatf("X = %0d: |Y - Excel| = %0d codigos Q2.14 = %0.2f LSB de 2^-%0d (max %0d)",
-                  tr.x, dif, real'(dif)/LSB_nFrac_Aux_D, nFrac_Aux_D, EXCEL_TOL_nFrac_Aux_D));
-
-    if (excel_fichero.exists(int'(tr.x))) begin
-      int d2 = int'(tr.y) - excel_fichero[int'(tr.x)];
-      if (d2 < 0) d2 = -d2;
-      tb_report::check(id, d2 <= EXCEL_TOL, "SCB",
-        $sformatf("Muestra del fichero Excel X = %0d: Y = %0d, Excel = %0d (|dif| = %0.2f LSB de 2^-%0d)",
-                  tr.x, tr.y, excel_fichero[int'(tr.x)], real'(d2)/LSB_nFrac_Aux_D, nFrac_Aux_D));
+    if (tr.test_id == 3) begin
+      n_diagnostico++;
+      if (error_rel > max_error_diagnostico) max_error_diagnostico = error_rel;
+      if (tr.x != 0 && error_rel >= LIMITE_ERROR) diagnostico_mayor5++;
     end
 
-    // ---- Precision ----
-    if (en_rango_trabajo(tr.x)) begin
-      if (err > max_err_trab[id]) max_err_trab[id] = err;
-      tb_report::check(id, err < ERR_MAX, "SCB",
-        $sformatf("X = %8.5f: error relativo %6.3f %% (max %0.1f %% en el rango de trabajo)",
-                  tr.x_real(), 100.0*err, 100.0*ERR_MAX));
+    if (tr.test_id == 1) comprobar_precision(tr, error_rel, trabajo, porcentaje_texto);
+    if (tr.test_id == 2) comprobar_excel(tr, excel_texto, diferencia_texto);
+    if (tr.test_id == 8) comprobar_exterior(tr, error_abs, error_rel, trabajo);
+    if (tr.test_id == 9) comprobar_aleatoria(tr, error_abs, error_rel, trabajo);
+
+    case (tr.test_id)
+      1: criterio = "precision_paso2";
+      2: criterio = "excel_estricto";
+      3: criterio = "modelo_y_caracterizacion";
+      8: criterio = "modelo_y_caracterizacion_exterior";
+      9: criterio = "precision_aleatoria";
+      default: criterio = "modelo_y_protocolo";
+    endcase
+    $fdisplay(fichero, "%0d,%0d,%0d,%0d,%0d,%s,%s,%0.10f,%s,%s,%s",
+      tr.test_id, tr.etiqueta_grados, tr.x, tr.y, esperado, excel_texto,
+      diferencia_texto, error_abs, rel_texto, trabajo ? "trabajo" : "exterior", criterio);
+    x_cobertura = int'(tr.x);
+    y_cobertura = int'(tr.y);
+    test_cobertura = tr.test_id;
+    cg_aritmetica.sample();
+  endfunction
+
+  function void comprobar_precision(transaction tr, real error_rel,
+                                    bit trabajo, string porcentaje_texto);
+    tabla_precision.push_back(tr);
+    if (trabajo) begin
+      dentro++;
+      if (error_rel > max_error_dentro) max_error_dentro = error_rel;
+      if (tr.x != 0)
+        informe::comprobar(1, error_rel < LIMITE_ERROR,
+          $sformatf("precision: X=%0d error=%0.6f %%", tr.x, 100.0*error_rel), 0);
     end else begin
-      if (err > max_err_fuera[id]) max_err_fuera[id] = err;
-      if (err >= ERR_MAX) n_fuera_5pc[id]++;
+      fuera++;
+      if (error_rel > max_error_fuera) max_error_fuera = error_rel;
+      if (error_rel >= LIMITE_ERROR) fuera_mayor5++;
     end
-
-    // Tabla detallada del Test 01 (barrido de -pi/2 a pi/2)
-    if (id == 1)
-      tb_report::info("SCB", $sformatf("x=%8.4f rad  X=%6d  Y=%6d  Excel=%6d  tanh=%8.5f  err=%7.3f%% %s",
-                      tr.x_real(), tr.x, tr.y, tr.y_excel, tanh_r(tr.x_real()), 100.0*err,
-                      en_rango_trabajo(tr.x) ? "" : "(fuera de +-60 grados)"), 1);
-
-    // Tabla por angulo del Test 09 (barrido de -pi/3 a pi/3), siempre visible
-    if (id == 9)
-      tb_report::info("SCB", $sformatf("x=%8.4f rad (%7.2f grados)  X=%6d  Y=%6d  Excel=%6d  tanh=%8.5f  err=%7.3f%%  %s",
-                      tr.x_real(), tr.x_real()*180.0/PI, tr.x, tr.y, tr.y_excel,
-                      tanh_r(tr.x_real()), 100.0*err,
-                      (err >= ERR_MAX) ? "<-- FALLA" : "OK"), 0);
-
-    x_val = tr.x;
-    y_val = tr.y;
-    cg_entrada.sample();
-    x_val = tr.x;
-    y_val = tr.y;
-    cg_entrada.sample();
+    $display("[TEST 01] grados=%0d X=%0d Y=%0d error=%s %% %s",
+      tr.etiqueta_grados, tr.x, tr.y, porcentaje_texto, trabajo ? "trabajo" : "caracterizacion");
   endfunction
 
-  function void resumen_test(int id);
-    if (!n_res.exists(id)) begin
-      tb_report::info("SCB", $sformatf("Test %02d: sin resultados", id), 0);
-      return;
+  function void comprobar_excel(transaction tr, inout string excel_texto,
+                                inout string diferencia_texto);
+    int diferencia;
+    informe::comprobar(2, excel.exists(int'(tr.x)) != 0, "entrada sin vector Excel");
+    if (excel.exists(int'(tr.x))) begin
+      diferencia = int'(tr.y) - excel[int'(tr.x)];
+      if (diferencia != 0) diferentes_excel++;
+      informe::comprobar(2, diferencia == 0,
+        $sformatf("Excel estricto: X=%0d Y=%0d Excel=%0d diferencia=%0d",
+          tr.x, tr.y, excel[int'(tr.x)], diferencia), 0);
+      excel_texto = $sformatf("%0d", excel[int'(tr.x)]);
+      diferencia_texto = $sformatf("%0d", diferencia);
     end
-    tb_report::info("SCB", $sformatf("Test %02d: %0d resultados | max |Y-Excel| = %0d codigos Q2.14 | error max rango trabajo = %0.3f %% | fuera del rango: error max = %0.2f %%, %0d muestras >= 5 %%",
-                    id, n_res[id], max_dif_excel[id], 100.0*max_err_trab[id],
-                    100.0*max_err_fuera[id], n_fuera_5pc[id]), 0);
   endfunction
 
-  // Tabla de error por angulo de un test
-  function void tabla_errores(int id);
-    int  n_falla = 0;
-    real err_max = 0.0;
-    punto_t p;
+  function void comprobar_exterior(transaction tr, real error_abs, real error_rel, bit trabajo);
+    tabla_exterior.push_back(tr);
+    n_exterior++;
 
-    if (!puntos.exists(id) || puntos[id].size() == 0) begin
-      tb_report::info("SCB", $sformatf("Test %02d: sin puntos para la tabla de errores", id), 0);
-      return;
+    informe::comprobar(8, !trabajo && int'(tr.x) >= X_MIN && int'(tr.x) <= X_MAX,
+      $sformatf("entrada exterior fuera del ambito previsto: X=%0d", tr.x));
+
+    if (error_rel >= LIMITE_ERROR) exterior_mayor5++;
+    if (error_rel > max_error_exterior) max_error_exterior = error_rel;
+    if (error_abs > max_abs_exterior) max_abs_exterior = error_abs;
+  endfunction
+
+  function void comprobar_aleatoria(transaction tr, real error_abs, real error_rel, bit trabajo);
+    tabla_aleatoria.push_back(tr);
+    n_aleatorias_precision++;
+
+    informe::comprobar(9, trabajo, $sformatf("aleatoria fuera del rango de trabajo: X=%0d", tr.x));
+    if (error_abs > max_abs_aleatorio) max_abs_aleatorio = error_abs;
+
+    if (tr.x == 0) begin
+      aleatorias_cero++;
+    end else begin
+      if (error_rel > max_error_aleatorio) max_error_aleatorio = error_rel;
+      if (error_rel >= LIMITE_ERROR) aleatorias_mayor5++;
+
+      informe::comprobar(9, error_rel < LIMITE_ERROR,
+        $sformatf("precision aleatoria: X=%0d error=%0.6f %%", tr.x, 100.0*error_rel), 0);
     end
+  endfunction
 
-    $display("");
-    $display("  TEST %02d - Error por angulo frente a tanh(x) (umbral %0.1f %%)", id, 100.0*ERR_MAX);
-    $display("  +-----+--------+----------+----------+--------+--------+------------+----------+---------+");
-    $display("  |  #  |   X    |  x (rad) |  x (deg) |   Y    | Excel  |  tanh(x)   | error %%  | estado  |");
-    $display("  +-----+--------+----------+----------+--------+--------+------------+----------+---------+");
-    foreach (puntos[id][i]) begin
-      p = puntos[id][i];
-      if (p.falla)         n_falla++;
-      if (p.err > err_max) err_max = p.err;
-      $display("  | %3d | %6d | %8.4f | %8.2f | %6d | %6d | %10.6f | %8.3f | %s |",
-               i, p.x, p.xr, p.xr*180.0/PI, p.y, p.y_excel, p.t, 100.0*p.err,
-               !p.falla  ? "  OK   " :
-               p.en_trab ? " FALLA " : " FALLA*");
-    end
-    $display("  +-----+--------+----------+----------+--------+--------+------------+----------+---------+");
-    $display("  (* fuera de +-60 grados: no cuenta como fallo del test)");
+  function void linea_tabla(int fd, string texto);
+    $display("%s", texto);
+    if (fd != 0) $fdisplay(fd, "%s", texto);
+  endfunction
 
-    if (n_falla == 0)
-      $display("  Ningun angulo supera el %0.1f %% (%0d puntos, error max %0.3f %%).",
-               100.0*ERR_MAX, puntos[id].size(), 100.0*err_max);
-    else begin
-      $display("  %0d de %0d angulos superan el %0.1f %%:", n_falla, puntos[id].size(), 100.0*ERR_MAX);
-      foreach (puntos[id][i]) begin
-        p = puntos[id][i];
-        if (p.falla)
-          $display("    -> x = %8.4f rad (%7.2f grados): error = %0.2f %% %s",
-                   p.xr, p.xr*180.0/PI, 100.0*p.err,
-                   p.en_trab ? "" : "(fuera de +-60 grados)");
+  function void imprimir_tabla_precision();
+    int fd, evaluables, fuera_umbral, ceros;
+    transaction tr;
+    transaction incumplimientos[$];
+    real referencia, error_abs, error_rel;
+    string porcentaje, estado;
+    string borde = "+-----+----------+----------+------------+------------+----------+--------+";
+    evaluables = 0;
+    fuera_umbral = 0;
+    ceros = 0;
+    fd = $fopen("tabla_precision.txt", "w");
+    if (!fd) $fatal(1, "No se puede crear tabla_precision.txt");
+    linea_tabla(fd, "");
+    linea_tabla(fd, $sformatf("TEST 01 - Error por angulo (umbral %0.0f %%)", 100.0*LIMITE_ERROR));
+    linea_tabla(fd, "");
+    linea_tabla(fd, borde);
+    linea_tabla(fd, "|  #  |  x (rad) |  x (deg) |   Y DUT    | tanh(x)    | error %  | estado |");
+    linea_tabla(fd, borde);
+    foreach (tabla_precision[i]) begin
+      tr = tabla_precision[i];
+      referencia = tanh_ref(tr.x_real());
+      error_abs = absoluto(tr.y_real() - referencia);
+      if (tr.x == 0) begin
+        ceros++;
+        porcentaje = "NO DEF.";
+        estado = (tr.y === 16'sd0) ? "OK" : "FALLA";
+      end else begin
+        evaluables++;
+        error_rel = error_abs/absoluto(referencia);
+        porcentaje = $sformatf("%0.3f", 100.0*error_rel);
+        estado = (!$isunknown(tr.y) && int'(tr.y) == modelo_entero(tr.x) &&
+                  error_rel < LIMITE_ERROR) ? "OK" : "FALLA";
+        if (error_rel >= LIMITE_ERROR) begin
+          fuera_umbral++;
+          incumplimientos.push_back(tr);
+        end
       end
+      linea_tabla(fd, $sformatf("| %3d | %8.4f | %8.2f | %10.6f | %10.6f | %8s | %6s |",
+        i, tr.x_real(), real'(tr.etiqueta_grados), tr.y_real(),
+        referencia, porcentaje, estado));
     end
-    $display("");
-
-    tb_report::anotar(id, $sformatf("Tabla por angulo: %0d de %0d angulos superan el %0.1f %% (error max %0.2f %%)",
-                                    n_falla, puntos[id].size(), 100.0*ERR_MAX, 100.0*err_max));
+    linea_tabla(fd, borde);
+    linea_tabla(fd, $sformatf("%0d de %0d angulos evaluables alcanzan o superan el %0.0f %%:",
+      fuera_umbral, evaluables, 100.0*LIMITE_ERROR));
+    foreach (incumplimientos[i]) begin
+      tr = incumplimientos[i];
+      referencia = tanh_ref(tr.x_real());
+      error_rel = absoluto(tr.y_real()-referencia)/absoluto(referencia);
+      linea_tabla(fd, $sformatf("  -> x = %8.4f rad (%7.2f grados): error = %0.2f %%",
+        tr.x_real(), real'(tr.etiqueta_grados), 100.0*error_rel));
+    end
+    if (ceros > 0) begin
+      linea_tabla(fd, "");
+      linea_tabla(fd, "  NO DEF.: en 0 grados el error relativo no esta definido, porque se divide entre tanh(0)=0.");
+      linea_tabla(fd, "  Si Y=0, el cociente seria 0/0. El estado de esa fila indica si se cumple Y=0.");
+    end
+    linea_tabla(fd, $sformatf("Filas observadas: %0d; paso: %0d grados; casos con denominador cero: %0d.",
+      tabla_precision.size(), PASO_GRADOS, ceros));
+    $fclose(fd);
   endfunction
-  
+
+  function void imprimir_tabla_adicional(int id, string nombre_archivo);
+    int fd, evaluables, ceros, mayores5;
+    transaction datos[$];
+    transaction tr;
+    real referencia, error_abs, error_rel, max_abs, max_rel;
+    bit modelo_correcto, ambito_correcto;
+    string porcentaje, estado;
+
+    if (id == 8) datos = tabla_exterior;
+    else if (id == 9) datos = tabla_aleatoria;
+    else $fatal(1, "La tabla adicional solo admite los Test 08 y 09");
+
+    evaluables = 0;
+    ceros = 0;
+    mayores5 = 0;
+    max_abs = 0.0;
+    max_rel = 0.0;
+    fd = $fopen(nombre_archivo, "w");
+    if (!fd) $fatal(1, "No se puede crear %s", nombre_archivo);
+
+    linea_tabla(fd, "");
+    linea_tabla(fd, $sformatf("TEST %02d - %s", id, descripcion_test(id)));
+    if (id == 8)
+      linea_tabla(fd, "El porcentaje exterior es informativo. Se exige el modelo entero y el protocolo, sin imponer el 5 %.");
+    else
+      linea_tabla(fd, $sformatf("Se exige error relativo menor del %0.0f %% en las muestras no nulas. En X=0 se exige Y=0.",
+        100.0*LIMITE_ERROR));
+    linea_tabla(fd, " # | X codigo | X rad | X grados | Y DUT | tanh(X) | error absoluto | error % | estado");
+
+    foreach (datos[i]) begin
+      tr = datos[i];
+      referencia = tanh_ref(tr.x_real());
+      error_abs = absoluto(tr.y_real()-referencia);
+      error_rel = 0.0;
+
+      if (id == 8)
+        ambito_correcto = int'(tr.x) >= X_MIN && int'(tr.x) <= X_MAX &&
+                         (int'(tr.x) < TRABAJO_MIN || int'(tr.x) > TRABAJO_MAX);
+      else
+        ambito_correcto = int'(tr.x) >= TRABAJO_MIN && int'(tr.x) <= TRABAJO_MAX;
+      modelo_correcto = !$isunknown(tr.y) && int'(tr.y) == modelo_entero(tr.x);
+
+      if (tr.x == 0) begin
+        ceros++;
+        porcentaje = "NO DEF.";
+        estado = (ambito_correcto && tr.y === 16'sd0) ? "OK" : "FALLA";
+      end else begin
+        evaluables++;
+        error_rel = error_abs/absoluto(referencia);
+        porcentaje = $sformatf("%0.6f", 100.0*error_rel);
+        if (error_rel >= LIMITE_ERROR) mayores5++;
+        if (error_rel > max_rel) max_rel = error_rel;
+
+        estado = (ambito_correcto && modelo_correcto && (id == 8 || error_rel < LIMITE_ERROR)) ? "OK" : "FALLA";
+      end
+      if (error_abs > max_abs) max_abs = error_abs;
+
+      linea_tabla(fd, $sformatf("%0d | %0d | %0.10f | %0.6f | %0.10f | %0.10f | %0.10f | %s | %s",
+        i, tr.x, tr.x_real(), tr.x_real()*180.0/PI, tr.y_real(), referencia, error_abs, porcentaje, estado));
+    end
+
+    linea_tabla(fd, $sformatf("Muestras=%0d; evaluables=%0d; ceros=%0d; error >=%0.0f %%: %0d.",
+      datos.size(), evaluables, ceros, 100.0*LIMITE_ERROR, mayores5));
+    if (evaluables > 0)
+      linea_tabla(fd, $sformatf("Muestras con error >=%0.0f %%: %0.6f %% de las evaluables; maximo relativo=%0.6f %%.",
+        100.0*LIMITE_ERROR, 100.0*real'(mayores5)/real'(evaluables), 100.0*max_rel));
+    linea_tabla(fd, $sformatf("Maximo error absoluto=%0.10f.", max_abs));
+    if (ceros > 0)
+      linea_tabla(fd, "NO DEF.: en X=0 el error relativo seria 0/0. Esa fila se comprueba exigiendo Y=0.");
+    $fclose(fd);
+  endfunction
 endclass

@@ -1,66 +1,141 @@
+// El driver es el componente del entorno de pruebas encargado de aplicar estímulos al DUT.
+// En este caso controla: X: dato de entrada, EnaData: señal que habilita la captura del dato y ResetN: reset activo a nivel bajo.
+// También controla cuándo se aplican los estímulos y cuánto se espera. Las comprobaciones de los resultados se realizan en el test o monitor,
+// para separar la generación de estímulos de la verificación.
+class driver;
 
-class tanh_driver;
-
+  // Referencia a la interfaz que conecta el entorno de pruebas con el DUT. "virtual" permite que una clase acceda a una interfaz de SystemVerilog.
+  // No crea una interfaz nueva: permite utilizar una instancia existente.
   virtual tanh_if vif;
-  int n_enviadas = 0;
 
+  // Constructor de la clase. Se ejecuta al crear el objeto. Recibe la interfaz que utilizará este driver para acceder a las señales del circuito.
   function new(virtual tanh_if vif);
+
+    // "this.vif" es el atributo de la clase y "vif" es el argumento recibido por el constructor.
     this.vif = vif;
+
   endfunction
 
-  // Valores iniciales en t = 0 (sin reset todavia)
-  task init();
-    vif.X       = '0;
-    vif.EnaData = 1'b0;
-    vif.ResetN  = 1'b1;
+
+  // Aplica un dato y espera hasta después del flanco en que se espera que el DUT lo capture. El argumento "x" es un valor de 16 bits con signo.
+  task capturar(input logic signed [15:0] x);
+
+    // Espera al siguiente flanco de bajada del reloj. Se modifican las entradas en bajada para que tengan tiempo
+    // de estabilizarse antes de la siguiente subida, que es cuando supone que el DUT captura sus entradas.
+    @(negedge vif.Clk);
+
+    // Coloca el dato recibido en la entrada del circuito.
+    vif.X = x;
+
+    // Activa la habilitación de captura.
+    vif.EnaData = 1;
+
+    // Espera al siguiente flanco de subida que es el instante previsto para la captura del dato.
+    @(posedge vif.Clk);
+
+    // Deja avanzar la simulación 2 ns después de la subida. Para que se ejecuten las actualizaciones del DUT correspondientes a ese flanco.
+    #2ns;
+
   endtask
 
-  // Espera n flancos de reloj
-  task esperar(int n);
-    repeat (n) @(vif.drv_cb);
+
+  // Desactiva la habilitación de entrada.
+  // No modifica el dato X, únicamente impide nuevas capturas que dependan de EnaData.
+  task desactivar();
+
+    // Espera a una bajada para cambiar EnaData separado del flanco de subida en que el DUT captura las entradas.
+    @(negedge vif.Clk);
+
+    // Deshabilita la captura de datos.
+    vif.EnaData = 0;
+
   endtask
 
-  // Cambia X sin habilitar la lectura
-  task poner_x(logic signed [15:0] x);
-    vif.drv_cb.X <= x;
-    tb_report::info("DRV", $sformatf("X = %0d (EnaData = 0)", x), 3);
+
+  // Espera el número de flancos de subida indicado. Después de cada flanco añade una espera de 2 ns.
+  // Por tanto, la tarea retorna después del último flanco contado, no exactamente en ese flanco.
+  task esperar(int ciclos);
+
+    // Repite el bloque "ciclos" veces.
+    repeat (ciclos) begin
+
+      // Espera al siguiente flanco de subida.
+      @(posedge vif.Clk);
+
+      // Espera 2 ns desde ese flanco.
+      // Si el monitor observa los resultados 1 ns después de cada subida, esta espera permite continuar cuando el monitor ya ha realizado esa observación.
+      // También evita leer inmediatamente en el flanco, antes de las actualizaciones no bloqueantes del DUT.
+      #2ns;
+
+    end
+
   endtask
 
-  // Pulso de EnaData de un ciclo con el dato x.
-  // Debe llamarse sincronizado con drv_cb; vuelve en el flanco en el que el
-  // DUT muestrea EnaData = 1 (flanco de captura si el circuito esta libre).
-  task enviar(logic signed [15:0] x);
-    vif.drv_cb.X       <= x;
-    vif.drv_cb.EnaData <= 1'b1;
-    @(vif.drv_cb);
-    vif.drv_cb.EnaData <= 1'b0;
-    n_enviadas++;
-    tb_report::info("DRV", $sformatf("EnaData con X = %0d (%8.5f)", x, a_real(x)), 2);
+
+  // Realiza un envío completo de un dato: lo presenta y habilita su captura, desactiva la habilitación y espera la latencia prevista del circuito.
+  // Como las llamadas son secuenciales, cada tarea termina antes de comenzar la siguiente.
+  task enviar(input logic signed [15:0] x);
+
+    // Aplica X y EnaData en una bajada. Vuelve 2 ns después de la siguiente subida, cuando se espera que el dato ya haya sido capturado.
+    capturar(x);
+
+    // Espera a la siguiente bajada y pone EnaData a cero. Con la temporización prevista, esto evita que el mismo dato vuelva a capturarse en la siguiente subida.
+    desactivar();
+
+    // Espera latencia flancos de subida adicionales.
+    esperar(LATENCIA);
+
   endtask
 
-  // Envia una transaccion y espera hasta poder enviar la siguiente:
-  // con espera = 0 la siguiente captura ocurre en el flanco LAT+1 (ritmo maximo)
-  task enviar_tr(tanh_transaction tr);
-    enviar(tr.x);
-    esperar(LAT + tr.espera);
+
+  // Cambia la entrada X manteniendo deshabilitada su captura. Para probar que el DUT no acepta un nuevo dato cuando EnaData vale cero.
+  // Esta tarea solo aplica el estímulo; el test o monitor debe comprobar que el comportamiento sea el esperado.
+  task cambiar_sin_habilitar(input logic signed [15:0] x);
+
+    // Sincroniza el cambio de las entradas con una bajada.
+    @(negedge vif.Clk);
+
+    // Cambia el dato presente en la entrada.
+    vif.X = x;
+
+    // Mantiene deshabilitada la captura del dato.
+    vif.EnaData = 0;
+
   endtask
 
-  // Reset asincrono entre flancos con comprobacion inmediata (2 ns despues).
-  //   desfase : tiempo tras el ultimo flanco en el que se activa ResetN
-  //   flancos : flancos de reloj que permanece activo
-  task reset_asincrono(int id, real desfase = T_CLK/4, int flancos = 1);
-    #(desfase);
-    vif.ResetN = 1'b0;
-    tb_report::info("DRV", "ResetN = 0 (entre flancos)", 1);
-    #2;
-    tb_report::check(id, (vif.Y === 16'sd0) && (vif.DataValid === 1'b0), "DRV",
-                     $sformatf("Reset asincrono: 2 ns despues Y = %0d, DataValid = %b (esperado 0, 0)",
-                               vif.Y, vif.DataValid));
-    repeat (flancos) @(posedge vif.Clk);
-    #(T_CLK/4);
-    vif.ResetN = 1'b1;
-    tb_report::info("DRV", "ResetN = 1", 1);
-    @(vif.drv_cb);
+
+  // Genera un pulso de reset activo a nivel bajo.
+  // La activación se desplaza respecto al flanco de bajada para aplicar el reset entre flancos de reloj.
+  task reset_asincrono();
+
+    // Toma un flanco de bajada como referencia temporal.
+    @(negedge vif.Clk);
+
+    // Avanza 7 ns desde esa bajada, para activar el reset fuera de un flanco, pero debe comprobarse que estos 7 ns no coincidan con otra transición del reloj.
+    #7ns;
+
+    // Deshabilita la entrada de datos durante el reset.
+    vif.EnaData = 0;
+
+    // Activa el reset. Si el DUT implementa un reset asíncrono, debe responder a esta activación sin esperar a una subida del reloj.
+    vif.ResetN = 0;
+
+    // Mantiene el reset activo y deja avanzar 2 ns.
+    #2ns;
+
+    // Espera dos flancos de bajada adicionales. ResetN sigue a cero durante toda esta espera.
+    // Se cuentan dos eventos de bajada, esto no significa necesariamente que hayan pasado dos períodos completos desde el instante exacto de activación del reset.
+    repeat (2) @(negedge vif.Clk);
+
+    // Desde la segunda bajada contada, espera otros 7 ns antes de liberar el reset.
+    #7ns;
+
+    // Desactiva el reset y permite que el DUT vuelva a su funcionamiento normal.
+    vif.ResetN = 1;
+
+    // Espera una subida adicional y después 2 ns, para continuar tras un flanco posterior a la liberación del reset y tras la observación prevista del monitor.
+    esperar(1);
+
   endtask
 
 endclass

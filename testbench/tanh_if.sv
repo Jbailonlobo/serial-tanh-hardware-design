@@ -1,86 +1,37 @@
-
+// 1 ns es la unidad de tiempo: un #1 sin unidad significa esperar 1 ns.
+// 1 ps es la precision con la que el simulador representa esos tiempos.
 `timescale 1ns/1ps
 
-interface tanh_if (input logic Clk);
-  import tanh_pkg::*;
+// Una interface agrupa las senales que comparten el circuito y el banco de pruebas. 
+// Aqui separamos esas conexiones porque el banco tiene driver, monitor y test.
+// tanh_if es el TIPO de interfaz. En tb_top, tanh_if vif(Clk); crea una instancia llamada vif y conecta el reloj externo a su entrada Clk.
+// Driver, circuito y monitor acceden a las mismas señales, no a copias. Esta instancia contiene las senales que van cambiando durante la simulacion.
+interface tanh_if(input logic Clk);
+  
+  // Clk es un unico bit y llega desde tb_top.
 
-  logic               ResetN;
-  logic signed [15:0] X;
-  logic               EnaData;
+  // Reset activo a cero: ResetN=0 reinicia el circuito y ResetN=1 lo libera. 
+  logic ResetN = 1'b1;
+
+  // Habilitacion de entrada: el banco la activa para solicitar la captura de X. Empieza en 0 para no pedir una captura al comenzar la simulacion.
+  logic EnaData = 1'b0;
+
+  // Se inicializa la entrada del circuito. Con [15:0] declara 16 bits y se interpreta con signo. 
+  logic signed [15:0] X = '0;
+
+  // El resultado del circuito, tambien tiene 16 bits con signo.
   logic signed [15:0] Y;
-  logic               DataValid;
 
-  clocking drv_cb @(posedge Clk);
-    default input #1step output #2ns;
-    output X, EnaData;
-    input  Y, DataValid;
-  endclocking
+  // El circuito activa esta señal para avisar de que Y contiene un resultado valido.
+  logic DataValid;
 
-  clocking mon_cb @(posedge Clk);
-    default input #1step;
-    input X, EnaData, Y, DataValid, ResetN;
-  endclocking
+  // Estos dos int guardan informacion de las pruebas, test_id guarda el numero de la prueba actual: si vale 3, estamos en el test 3. Permite indicar a que 
+  // prueba pertenece un error y contabilizarlo. Empieza en 7 porque primero comprobamos el reset inicial, y esa comprobacion pertenece al test 7, dedicado al reset.
+  // Despues se ejecutan test01, test02, ..., test09. Cada uno llama a iniciar(id, nombre), que hace vif.test_id = id en tanh_test.sv.
+  int test_id = 7;
 
-  modport dut (input Clk, ResetN, X, EnaData, output Y, DataValid);
-  modport drv (clocking drv_cb, output ResetN, input Clk, Y, DataValid);
-  modport mon (clocking mon_cb, input Clk, ResetN);
-
-  // ---- Modelo de ocupacion para las aserciones (no forma parte del DUT) ----
-  int unsigned ocup;                     // 0 = libre, 1..LAT = ciclo de calculo
-  bit          tras_reset = 0;
-  bit          res_esperado;             // 1 en el ciclo en que debe estar DataValid
-
-  always @(posedge Clk or negedge ResetN)
-    if (!ResetN) begin
-      ocup       <= 0;
-      tras_reset <= 1;
-    end
-    else if (ocup != 0) ocup <= (ocup == LAT) ? 0 : ocup + 1;
-    else if (EnaData)   ocup <= 1;
-
-  // Se activa en el flanco LAT tras la captura, el mismo en que el DUT
-  // activa DataValid (equivale a $past(EnaData, LAT+1) con el circuito libre)
-  always @(posedge Clk or negedge ResetN)
-    if (!ResetN) res_esperado <= 1'b0;
-    else         res_esperado <= (ocup == LAT);
-
-  // ---- A1: DataValid dura un ciclo ----
-  A1_dv_un_ciclo: assert property (
-    @(posedge Clk) disable iff (!ResetN)
-      DataValid |=> !DataValid)
-    else tb_report::fallo_asercion("A1", "DataValid dura mas de un ciclo");
-
-  // ---- A2: latencia exacta ----
-  A2_latencia: assert property (
-    @(posedge Clk) disable iff (!ResetN)
-      (EnaData && ocup == 0) |=> (!DataValid)[*LAT] ##1 DataValid)
-    else tb_report::fallo_asercion("A2", $sformatf("el resultado no llega exactamente %0d ciclos despues de la captura", LAT));
-
-  // ---- A3: Y estable sin DataValid ----
-  A3_y_estable: assert property (
-    @(posedge Clk) disable iff (!ResetN)
-      !DataValid |-> $stable(Y))
-    else tb_report::fallo_asercion("A3", "Y cambia con DataValid = 0");
-
-  // ---- A4: no hay resultados sin peticion ----
-  A4_sin_peticion: assert property (
-    @(posedge Clk) disable iff (!ResetN)
-      DataValid |-> res_esperado)
-    else tb_report::fallo_asercion("A4", "DataValid sin una captura LAT ciclos antes (resultado espontaneo)");
-
-  // ---- A5: salidas definidas tras el reset ----
-  A5_sin_x: assert property (
-    @(posedge Clk) disable iff (!ResetN || !tras_reset)
-      !$isunknown({Y, DataValid}))
-    else tb_report::fallo_asercion("A5", "Y o DataValid con valor X/Z");
-
-  // Cobertura de las aserciones principales (xsim no soporta 'cover property';
-  // en QuestaSim se compilan y aparecen en el informe de cobertura)
-`ifndef XILINX_SIMULATOR
-  C2_resultado:  cover property (@(posedge Clk) disable iff (!ResetN)
-                   (EnaData && ocup == 0) ##(LAT+1) DataValid);
-  C_peticion_ocupado: cover property (@(posedge Clk) disable iff (!ResetN)
-                   EnaData && ocup != 0);
-`endif
+  // tanh_test escribe aqui el recuento final de fallos. El script de QuestaSim lo consulta para conocer el resultado. -1 indica que aun no se ha escrito
+  // ese recuento; 0 indicara que la ejecucion termino sin fallos contabilizados.
+  int total_fallos = -1;
 
 endinterface

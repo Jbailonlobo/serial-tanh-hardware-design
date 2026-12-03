@@ -1,150 +1,78 @@
+// 1 ns es la unidad de tiempo: un #1 sin unidad significa esperar 1 ns.
+// 1 ps es la precision con la que el simulador representa esos tiempos.
 `timescale 1ns/1ps
 
-//============================================================================
-//   tanh(x) ~ x + a3*x^3 + a5*x^5 + a7*x^7      (a3=-1/3, a5=2/15, a7=-17/315)
-//
-//   X, Y, Salida : Q2.14 | Aux_D, Temp : Q6.8 | coeficientes Q1.7 ampliados a Q2.14
-//
-//   Señales de control:
-//     Start     : 0 -> X (Q6.8)       1 -> producto del multiplicador
-//     Load      : 0 -> Temp           1 -> salida del mux Start
-//     Ena_1     : 0 -> carga Aux_D    1 -> Aux_D conserva su valor
-//     Ena_2     : 0 -> Salida <= Salida + Aux_D   1 -> Salida conserva su valor
-//     Load_Temp : 1 -> Temp <= Aux_D  0 -> Temp conserva su valor
-//     Sel_1     : 0 -> X              1 -> coeficiente (Sel_2)
-//     Sel_2     : 00 -> 1, 01 -> a3, 10 -> a5, 11 -> a7
-//
-//   Secuencia: ciclo 0 de captura + 13 ciclos de calculo (4 terminos)
-//     C0  ESPERA, EnaData=1 : X_reg <= X ; Aux_D, Temp, Salida <= 0
-//     C1  Aux_D <= X
-//     C2  Aux_D <= X^2      ; Salida <= X
-//     C3  Aux_D <= X^3
-//     C4  Aux_D <= a3*X^3   ; Temp <= X^3
-//     C5  Aux_D <= Temp(X^3); Salida <= X + a3X^3
-//     C6  Aux_D <= X^4
-//     C7  Aux_D <= X^5
-//     C8  Aux_D <= a5*X^5   ; Temp <= X^5
-//     C9  Aux_D <= Temp(X^5); Salida <= ... + a5X^5
-//     C10 Aux_D <= X^6
-//     C11 Aux_D <= X^7
-//     C12 Aux_D <= a7*X^7   ; Temp <= X^7
-//     C13 Aux_D <= X        ; Salida <= ... + a7X^7 ; Y <= resultado ; DataValid
-//============================================================================
+// En este archivo se define la arquitectura serie de la tanh(X) con cuatro terminos,donde se reutiliza un multiplicador y un sumador.
+// El control se implementa con una maquina de estados formada por ESPERA y 13 estados de calculo, CICLO_1 a CICLO_13, uno por ciclo de reloj.
+// En ESPERA se acepta X y se inicializan los registros cuando EnaData esta activo. Cada estado de calculo selecciona los operandos y habilita los registros
+// necesarios para generar las potencias, aplicar los coeficientes y sumar.
+// Temp guarda las potencias que se necesitan en calculos posteriores. En CICLO_13 se acumula el ultimo termino, se actualiza Y y se activa DataValid.
+// Las operaciones de cada estado se registran en el siguiente flanco de subida.
+// Formatos de punto fijo: X, Salida e Y en Q2.14; Aux_D y Temp en Q6.8 por defecto. Los coeficientes a3, a5 y a7 se cuantizan en Q1.7 mediante floor(a*128).
 
 module tanh_serie #(
-  parameter int N_TERMS     = 4,     // nº de terminos (la maquina de estados esta hecha para 4)
-  parameter int nInt_Aux_D  = 6,     // bits enteros de Aux_D y Temp (incl. signo)
-  parameter int nFrac_Aux_D = 8,     // bits fraccionarios de Aux_D y Temp
-  parameter int nFrac_Coeff = 7      // bits fraccionarios de los coeficientes
+  parameter int FRAC_AUX = 8 // precision Q6.8 de la arquitectura original
 )(
-  input  logic               Clk,
-  input  logic               ResetN,     // asincrono, activo a nivel bajo
-  input  logic signed [15:0] X,          // Q2.14
-  input  logic               EnaData,    // dato nuevo (1 ciclo)
-  output logic signed [15:0] Y,          // Q2.14
-  output logic               DataValid   // resultado valido (1 ciclo)
+  input  logic Clk,
+  input  logic ResetN,
+  input  logic signed [15:0] X,
+  input  logic EnaData,
+  output logic signed [15:0] Y,
+  output logic DataValid
 );
+  localparam int W_AUX  = 6 + FRAC_AUX; // Bits totales de Aux_D y Temp. Total bits = 6 + 8 = 14.
+  localparam int W_PROD = W_AUX + 16; // Bits del producto de Aux_D por X_reg o por un coeficiente. Total bits 14 + 16 = 30 bits.
 
-  localparam int X_frac  = 14;                         // bits fraccionarios de X, Y y Salida
-  localparam int W_Aux_D = nInt_Aux_D + nFrac_Aux_D;   // ancho de Aux_D / Temp   (14, Q6.8)
-  localparam int W_prod  = W_Aux_D + 16;               // ancho del producto      (30, Q8.22)
-  localparam int EW      = nInt_Aux_D + X_frac;        // operandos de la suma    (20, Q6.14)
-  localparam int W_sum   = EW + 1;                     // resultado de la suma    (21, Q7.14)
+  // Ampliacion de los coeficientes de Q1.7 a Q2.14. Como pasamos de 7 a 14, 14 - 7 = 7, entonces multiplicamos el coeficiente por 2⁷, excepto el UNO que ya
+  // viene en formato Q2.14 entonces se representa como 1 * 2¹⁴ = 16384.
+  localparam logic signed [15:0] UNO = 16'sd16384;
+  localparam logic signed [15:0] A3  = -16'sd5504;
+  localparam logic signed [15:0] A5  = 16'sd2176;
+  localparam logic signed [15:0] A7  = -16'sd896;
 
-  // La secuencia de estados esta escrita para 4 terminos
-  initial
-    if (N_TERMS != 4) $fatal(1, "tanh_serie: la maquina de estados solo admite N_TERMS = 4");
 
-  // ---------------- Coeficientes: Q1.nFrac_Coeff truncados, ampliados a Q2.14 --------
-  function automatic logic signed [15:0] coef(input int k);
-    real c;
-    case (k)
-      0: c =  1.0;
-      1: c = -1.0/3.0;
-      2: c =  2.0/15.0;
-      3: c = -17.0/315.0;
-      default: c = 0.0;
-    endcase
-    if (k == 0) return 16'sd1 <<< X_frac;                                            // +1 exacto
-    return 16'($rtoi($floor(c * (2.0**nFrac_Coeff)))) <<< (X_frac - nFrac_Coeff);   // INT() de Excel = floor
-  endfunction
-
-  logic signed [15:0] COEF [4];
-  assign COEF[0] = coef(0);    // 1
-  assign COEF[1] = coef(1);    // a3
-  assign COEF[2] = coef(2);    // a5
-  assign COEF[3] = coef(3);    // a7
-
-  // ---------------- Señales de control ------------------------------------
-  logic       Start, Load, Ena_1, Ena_2, Load_Temp, Sel_1;
-  logic [1:0] Sel_2;
-  logic       Clr;                       // ciclo 0: inicializa los registros
-  logic       Fin;                       // ultimo ciclo de calculo
-
-  // ---------------- Ruta de datos ------------------------------------------
-  logic signed [15:0]        X_reg;      // Q2.14
-  logic signed [W_Aux_D-1:0] Xa;         // X en Q6.8
-  logic signed [W_Aux_D-1:0] Aux_D, Temp;// Q6.8
-  logic signed [15:0]        Salida;     // Q2.14
-  logic signed [15:0]        OpB;        // Q2.14
-  logic signed [W_prod-1:0]  Prod;       // Q8.22
-  logic signed [W_Aux_D-1:0] Mult, MuxStart, MuxLoad;
-  logic signed [EW-1:0]      AuxExt, SalExt;  // Q6.14
-  logic signed [W_sum-1:0]   Suma;       // Q7.14
-
-  assign Xa       = W_Aux_D'(X_reg >>> (X_frac - nFrac_Aux_D));   // Q2.14 -> Q6.8 (floor)
-  assign OpB      = Sel_1 ? COEF[Sel_2] : X_reg;                  // muxes Sel_2 / Sel_1
-  assign Prod     = Aux_D * OpB;                                  // Q8.22
-  assign Mult     = W_Aux_D'(Prod >>> X_frac);                    // Q8.22 -> Q6.8 (floor)
-  assign MuxStart = Start ? Mult : Xa;
-  assign MuxLoad  = Load  ? MuxStart : Temp;
-  assign AuxExt   = EW'(Aux_D) <<< (X_frac - nFrac_Aux_D);        // Q6.8  -> Q6.14 (ceros)
-  assign SalExt   = EW'(Salida);                                  // Q2.14 -> Q6.14 (signo)
-  assign Suma     = W_sum'(AuxExt) + W_sum'(SalExt);              // Q7.14
-
-  // Registro de entrada X
-  always_ff @(posedge Clk or negedge ResetN)
-    if (!ResetN)  X_reg <= '0;
-    else if (Clr) X_reg <= X;
-
-  // Aux_D (Ena_1 activo a nivel bajo)
-  always_ff @(posedge Clk or negedge ResetN)
-    if (!ResetN)     Aux_D <= '0;
-    else if (Clr)    Aux_D <= '0;
-    else if (!Ena_1) Aux_D <= MuxLoad;
-
-  // Temp
-  always_ff @(posedge Clk or negedge ResetN)
-    if (!ResetN)        Temp <= '0;
-    else if (Clr)       Temp <= '0;
-    else if (Load_Temp) Temp <= Aux_D;
-
-  // Salida (Ena_2 activo a nivel bajo). En la captura se pone a 0.
-  always_ff @(posedge Clk or negedge ResetN)
-    if (!ResetN)     Salida <= '0;
-    else if (Clr)    Salida <= '0;
-    else if (!Ena_2) Salida <= Suma[15:0];       // Q7.14 -> Q2.14
-
-  // ---------------- Unidad de control: un estado por ciclo -----------------
+  // Definimos los 14 estados: uno de espera y 13 de calculo.
+  // Se utilizan 4 bits porque permiten representar hasta 16 estados.
   typedef enum logic [3:0] {
-    ESPERA,
-    CICLO_1,  CICLO_2,  CICLO_3,  CICLO_4,
-    CICLO_5,  CICLO_6,  CICLO_7,  CICLO_8,
-    CICLO_9,  CICLO_10, CICLO_11, CICLO_12,
-    CICLO_13
+    ESPERA, CICLO_1, CICLO_2, CICLO_3, CICLO_4, CICLO_5,
+    CICLO_6, CICLO_7, CICLO_8, CICLO_9, CICLO_10,
+    CICLO_11, CICLO_12, CICLO_13
   } estado_t;
 
+  // Declaramos el estado actual y el siguiente estado.
   estado_t estado, siguiente;
 
-  // Registro de estado
-  always_ff @(posedge Clk or negedge ResetN)
-    if (!ResetN) estado <= ESPERA;
-    else         estado <= siguiente;
+// Señales de control para seleccionar operandos y habilitar registros.
+  logic Start, Load, Ena_1, Ena_2, Load_Temp, Sel_1;
+  logic [1:0] Sel_2;
+  logic Captura, Fin;
 
-  // Estado siguiente: avanza un estado por flanco
-  always_comb
+  // Registro de entrada, acumulador, coeficiente y segundo operando del multiplicador.
+  logic signed [15:0] X_reg, Salida, Coeficiente, OpB;
+
+  // Registros para conservar los resultados intermedios.
+  logic signed [W_AUX-1:0] Aux_D, Temp;
+
+  // Señales del producto y de los operandos ampliados para alinear sus formatos.
+  logic signed [W_PROD-1:0] Producto, X_ampliada, Temp_ampliado;
+  logic signed [W_PROD-1:0] Aux_ampliado, MuxStart, MuxLoad, MuxEna1;
+
+  // Operandos del sumador en Q6.14 y resultado con un bit adicional en Q7.14.
+  logic signed [19:0] Aux_suma, Salida_suma;
+  logic signed [20:0] Suma;
+
+  // Captura se activa cuando llega una peticion estando en ESPERA.
+  assign Captura = (estado == ESPERA) && EnaData;
+
+  // Fin se activa durante el ultimo estado de calculo.
+  assign Fin = (estado == CICLO_13);
+
+  // Definimos el orden de los estados. En ESPERA se mantiene esperando hasta que EnaData vale 1 y en ese momento recorre CICLO_1 hasta CICLO_13 y vuelve a ESPERA.
+  // El cambio de estado se realiza en el siguiente flanco de subida del reloj.
+  always_comb begin
+    siguiente = estado;
     case (estado)
-      ESPERA:   siguiente = EnaData ? CICLO_1 : ESPERA;
+      ESPERA:   if (EnaData) siguiente = CICLO_1;
       CICLO_1:  siguiente = CICLO_2;
       CICLO_2:  siguiente = CICLO_3;
       CICLO_3:  siguiente = CICLO_4;
@@ -160,67 +88,152 @@ module tanh_serie #(
       CICLO_13: siguiente = ESPERA;
       default:  siguiente = ESPERA;
     endcase
+  end
 
-  assign Clr = (estado == ESPERA) && EnaData;
-  assign Fin = (estado == CICLO_13);
-
-  // Salidas de control de cada estado
+  // Inicializamos los valores por defecto para conservar registros. Ena_1 y Ena_2 activos a cero.
+  // Definimos las señales de control de cada estado para seleccionar las operaciones y los datos que se guardan en los registros.
+  // CICLO_1 carga X en Aux_D. CICLO_2 suma ese X anterior y calcula X^2 a la vez.
   always_comb begin
-    // Valores por defecto: no se carga nada
-    Start = 1'b1; Load = 1'b1; Ena_1 = 1'b1; Ena_2 = 1'b1;
-    Load_Temp = 1'b0; Sel_1 = 1'b0; Sel_2 = 2'b00;
-
+    Start = 1'b1;
+    Load = 1'b1;
+    Ena_1 = 1'b1;
+    Ena_2 = 1'b1;
+    Load_Temp = 1'b0;
+    Sel_1 = 1'b0;
+    Sel_2 = 2'b00;
     case (estado)
-      CICLO_1: begin                    // Aux_D <= X
+      CICLO_1: begin
         Start = 1'b0; Ena_1 = 1'b0;
       end
-      CICLO_2: begin                    // Aux_D <= X^2 ; Salida <= X
+      CICLO_2: begin
         Ena_1 = 1'b0; Ena_2 = 1'b0;
       end
-      CICLO_3: begin                    // Aux_D <= X^3
+      CICLO_3, CICLO_6, CICLO_7, CICLO_10, CICLO_11:
         Ena_1 = 1'b0;
-      end
-      CICLO_4: begin                    // Aux_D <= a3*X^3 ; Temp <= X^3
+      CICLO_4: begin
         Sel_1 = 1'b1; Sel_2 = 2'b01; Ena_1 = 1'b0; Load_Temp = 1'b1;
       end
-      CICLO_5: begin                    // Aux_D <= Temp (X^3) ; Salida += a3*X^3
-        Load = 1'b0; Ena_1 = 1'b0; Ena_2 = 1'b0;
-      end
-      CICLO_6: begin                    // Aux_D <= X^4
-        Ena_1 = 1'b0;
-      end
-      CICLO_7: begin                    // Aux_D <= X^5
-        Ena_1 = 1'b0;
-      end
-      CICLO_8: begin                    // Aux_D <= a5*X^5 ; Temp <= X^5
+      CICLO_8: begin
         Sel_1 = 1'b1; Sel_2 = 2'b10; Ena_1 = 1'b0; Load_Temp = 1'b1;
       end
-      CICLO_9: begin                    // Aux_D <= Temp (X^5) ; Salida += a5*X^5
-        Load = 1'b0; Ena_1 = 1'b0; Ena_2 = 1'b0;
-      end
-      CICLO_10: begin                   // Aux_D <= X^6
-        Ena_1 = 1'b0;
-      end
-      CICLO_11: begin                   // Aux_D <= X^7
-        Ena_1 = 1'b0;
-      end
-      CICLO_12: begin                   // Aux_D <= a7*X^7 ; Temp <= X^7
+      CICLO_12: begin
         Sel_1 = 1'b1; Sel_2 = 2'b11; Ena_1 = 1'b0; Load_Temp = 1'b1;
       end
-      CICLO_13: begin                   // Aux_D <= X ; Salida += a7*X^7 ; Y <= resultado
+      CICLO_5, CICLO_9: begin
+        Load = 1'b0; Ena_1 = 1'b0; Ena_2 = 1'b0;
+      end
+      CICLO_13: begin
         Start = 1'b0; Ena_1 = 1'b0; Ena_2 = 1'b0;
       end
-      default: ;                        // ESPERA: valores por defecto
+      default: ;
     endcase
   end
 
-  // ---------------- Registro de salida -------------------------------------
-  always_ff @(posedge Clk or negedge ResetN)
+// Seleccionamos el coeficiente segun la senal de control Sel_2. La seleccion se actualiza sin esperar a un flanco del reloj.
+  always_comb begin
+    case (Sel_2)
+      2'b00: Coeficiente = UNO;
+      2'b01: Coeficiente = A3;
+      2'b10: Coeficiente = A5;
+      2'b11: Coeficiente = A7;
+      default: Coeficiente = UNO;
+    endcase
+  end
+
+  // Elegimos el segundo operando, un coeficiente si Sel_1=1, o la entrada X almacenada si Sel_1=0.
+  assign OpB = Sel_1 ? Coeficiente : X_reg;
+
+  // Multiplicamos el valor de Aux_D por el operando seleccionado.
+  assign Producto = Aux_D * OpB;
+
+  // Producto tiene 22 bits fraccionarios: 8 de Aux_D + 14 del otro operando.
+  // Antes de seleccionar entre Producto y los otros datos, los expresamos todos con el mismo formato para que el multiplexor pueda seleccionar cualquiera de los 
+  // dos sin cambiar su interpretacion.
+
+  // X_reg esta en Q2.14 y tiene 16 bits. Primero lo ampliamos a 30 bits repitiendo el signo por la izquierda y queda en Q16.14, conservando el mismo valor.
+  // Despues desplazamos 8 posiciones a la izquierda y lo interpretamos como Q8.22: 8 bits de parte entera, incluido el signo, y 22 fraccionarios.
+  assign X_ampliada = W_PROD'(X_reg) <<< FRAC_AUX;
+
+  // Temp esta en Q6.8 y tiene 14 bits. Primero lo ampliamos a 30 bits repitiendo el signo por la izquierda: queda en Q22.8, conservando el mismo valor.
+  // Despues desplazamos 14 posiciones a la izquierda y lo interpretamos como Q8.22: 8 bits de parte entera, incluido el signo, y 22 fraccionarios.
+  // Esta conversion se hace antes del multiplexor MuxLoad para que Temp tenga el mismo tamaño y formato que el dato que llega de MuxStart.
+  assign Temp_ampliado = W_PROD'(Temp) <<< 14;
+
+  // Aux_ampliado entra al multiplexor controlado por Ena_1. Su otra entrada viene de MuxLoad, que tiene formato Q8.22 y 30 bits.
+  // Por eso convertimos tambien Aux_D a ese tamaño y formato. Aux_D parte de Q6.8, primero lo ampliamos a 30 bits repitiendo el signo,
+  // quedando en Q22.8. Despues desplazamos 14 posiciones a la izquierda y lo interpretamos como Q8.22, conservando el valor representado.
+  assign Aux_ampliado = W_PROD'(Aux_D) <<< 14;
+
+  // Primer multiplexor: seleccionamos el resultado de la multiplicacion si Start=1, o la entrada X ampliada si Start=0. Ambos datos ya tienen 30 bits y formato Q8.22.
+  assign MuxStart = Start ? Producto : X_ampliada;
+
+  // Segundo multiplexor: seleccionamos el dato de MuxStart si Load=1, o la potencia guardada en Temp si Load=0.
+  // Ambos datos ya estan en Q8.22, por lo que podemos elegir entre ellos manteniendo la misma forma de interpretar el resultado.
+  assign MuxLoad = Load ? MuxStart : Temp_ampliado;
+
+  // Tercer multiplexor: si Ena_1=1, seleccionamos el valor actual de Aux_D ampliado para conservarlo, si Ena_1=0, seleccionamos el dato de MuxLoad.
+  // Ambos datos tienen 30 bits y formato Q8.22. El resultado se convierte de nuevo al formato de Aux_D antes de guardarlo.
+  assign MuxEna1 = Ena_1 ? Aux_ampliado : MuxLoad;
+
+  // Aux_D entra al sumador junto con Salida, que tiene 14 bits fraccionarios. Por eso convertimos Aux_D de Q6.8 a Q6.14. Primero lo ampliamos de 14 a 20 bits 
+  // repitiendo el signo por la izquierda: queda en Q12.8, conservando el valor. Despues desplazamos 14-8=6 posiciones a la izquierda y lo interpretamos
+  // como Q6.14: 6 bits enteros, incluido el signo, y 14 fraccionarios.  
+  assign Aux_suma = 20'(Aux_D) <<< (14 - FRAC_AUX);
+
+  // Salida esta en Q2.14 y tiene 16 bits. La ampliamos a 20 bits repitiendo el signo por la izquierda: queda en Q6.14, con el mismo tamaño y formato que Aux_suma.
+  // Aqui no desplazamos porque ya tiene 14 bits fraccionarios.
+  assign Salida_suma = 20'(Salida);
+
+  // Sumamos Aux_suma y Salida_suma, ambos en Q6.14, 20 bits totales. Antes de sumar, ampliamos cada operando a 21 bits repitiendo el signo.
+  // Ese bit adicional permite guardar una suma que necesite un bit entero mas. El resultado queda en Q7.14: 7 bits enteros, incluido el signo, y los mismos 14 bits fraccionarios.
+  assign Suma = 21'(Aux_suma) + 21'(Salida_suma);
+
+  // Este bloque se ejecuta en cada flanco de subida de Clk o cuando ResetN pasa de 1 a 0. Ya que guarda los datos en los registros y actualiza el estado.
+  always_ff @(posedge Clk or negedge ResetN) begin
+
+    // Si ResetN=0, reiniciamos inmediatamente el circuito,
+    // sin esperar al siguiente flanco del reloj.
     if (!ResetN) begin
-      Y <= '0; DataValid <= 1'b0;
+      estado <= ESPERA;     // Volvemos al estado de espera.
+      X_reg <= '0;          // '0 pone a cero todos los bits del registro.
+      Aux_D <= '0;
+      Temp <= '0;
+      Salida <= '0;
+      Y <= '0;
+      DataValid <= 1'b0;    // No hay un resultado valido.
+
     end else begin
+      // En cada flanco de subida, pasamos al estado siguiente.
+      estado <= siguiente;
+
+      // DataValid vale 1 al terminar CICLO_13, cuando Fin esta activo.
+      // En el siguiente flanco vuelve a 0.
       DataValid <= Fin;
+
+      // Si estamos en ESPERA y EnaData=1, guardamos la nueva entrada y ponemos a cero los registros utilizados para el calculo.
+      if (Captura) begin
+        X_reg <= X;
+        Aux_D <= '0;
+        Temp <= '0;
+        Salida <= '0;
+
+      end else begin
+        // Guardamos en Aux_D el dato seleccionado por los multiplexores. MuxEna1 esta en Q8.22 y tiene 30 bits. Desplazamos 14 posiciones a la derecha conservando el signo:
+        // descartamos 14 bits fraccionarios y quedan 8. Despues ajustamos a W_AUX bits quedandonos con los 14 bits menos significativos, por lo que Aux_D vuelve a quedar en Q6.8.
+        Aux_D <= W_AUX'(MuxEna1 >>> 14);
+
+        // Si Load_Temp=1, guardamos en Temp el valor que tenia Aux_D antes de este flanco. Asi conservamos la potencia mientras
+        // Aux_D se actualiza con el resultado de multiplicarla por el coeficiente.
+        if (Load_Temp) Temp <= Aux_D;
+
+        // Si Ena_2=0, actualizamos el acumulador con la suma. Seleccionamos los 16 bits inferiores para pasar de Q7.14 a Q2.14, manteniendo los 14 bits fraccionarios.
+        // Si Ena_2=1, Salida conserva su valor.
+        if (!Ena_2) Salida <= Suma[15:0];
+      end
+
+      // Al terminar CICLO_13, guardamos el resultado final en Y, en Q2.14. Usamos Suma directamente porque Salida se actualiza en este mismo flanco: leer Salida 
+      // aqui daria el valor anterior a la ultima suma. Mientras Fin=0, Y conserva el ultimo resultado.
       if (Fin) Y <= Suma[15:0];
     end
-
+  end
 endmodule
